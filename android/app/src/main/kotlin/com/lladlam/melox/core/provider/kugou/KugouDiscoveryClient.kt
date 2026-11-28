@@ -1,10 +1,12 @@
 package com.lladlam.melox.core.provider.kugou
 
+import com.lladlam.melox.core.dailyhistory.MeloXDailyClock
 import com.lladlam.melox.core.music.model.MusicAccountSummary
 import com.lladlam.melox.core.music.model.MusicAlbumRef
 import com.lladlam.melox.core.music.model.MusicArtistRef
 import com.lladlam.melox.core.music.model.MusicHomeFeed
 import com.lladlam.melox.core.music.model.MusicPage
+import com.lladlam.melox.core.music.model.MusicPlaylistDetail
 import com.lladlam.melox.core.music.model.MusicPlaylistSummary
 import com.lladlam.melox.core.music.model.MusicRankingSummary
 import com.lladlam.melox.core.music.model.MusicResourceId
@@ -42,6 +44,28 @@ class KugouDiscoveryClient(
                 else -> "酷狗音乐"
             },
         )
+    }
+
+    fun personalDailyPlaylist(): MusicPlaylistSummary? = sessionProvider().takeIf { it.isLoggedIn }?.let {
+        MusicPlaylistSummary(
+            id = MusicResourceId(source, "daily:${MeloXDailyClock.todayKey()}"),
+            title = "每日推荐",
+            creatorName = source.displayName,
+            isEditable = false,
+        )
+    }
+
+    fun dailyPlaylistDetail(playlist: MusicPlaylistSummary): MusicPlaylistDetail {
+        val session = sessionProvider()
+        check(session.isLoggedIn) { "请先登录${source.displayName}" }
+        val response = requests.post(
+            path = "/everyday_song_recommend",
+            body = JSONObject().put("platform", "android").put("userid", session.userId),
+            headers = mapOf("x-router" to "everydayrec.service.kugou.com"),
+        )
+        val tracks = flattenObjects(response).mapNotNull(::parseTrack).distinctBy { it.id }
+        check(tracks.isNotEmpty()) { "${source.displayName}没有返回今日推荐歌曲" }
+        return MusicPlaylistDetail(playlist, tracks, tracks.size.toLong())
     }
 
     suspend fun homeFeed(

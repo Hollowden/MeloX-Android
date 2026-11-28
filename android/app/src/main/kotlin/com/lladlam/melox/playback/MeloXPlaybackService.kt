@@ -103,6 +103,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -147,7 +148,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var systemLyricsLastIndex = Int.MIN_VALUE
     private var systemLyricsLastDispatchRealtimeMs = 0L
     private var systemLyricsLastPlaying = false
+    private var lyricsNotificationPosted = false
     private val lyricsNotificationArtwork = LyricsNotificationArtwork()
+    /** 防止高频切歌引发 ExoPlayer 状态混乱的防抖时间戳（单位：毫秒） */
+    private var lastSkipRealtimeMs = 0L
 
     private var notificationLeftAction = MeloXNotificationAction.PlayMode
     private var notificationRightAction = MeloXNotificationAction.Favorite
@@ -168,6 +172,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     /** 同一首曲目的自动断点续播恢复次数（防止死循环，最多 2 次）。 */
     private var stalledRecoveryMediaId: String? = null
     private var stalledRecoveryCount = 0
+    private var recoveryProgressStartMs = C.TIME_UNSET
+    private var playbackRecoveryJob: Job? = null
+    private var playbackPositionRevision = 0L
     private var bufferingStartedAtRealtimeMs = 0L
     private var lastObservedPlayingMediaId: String? = null
     private var lastObservedPlayingPosMs = C.TIME_UNSET
@@ -184,13 +191,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 Player.STATE_BUFFERING -> {
                     if (bufferingStartedAtRealtimeMs == 0L) bufferingStartedAtRealtimeMs = now
                     val elapsed = now - bufferingStartedAtRealtimeMs
-                    if (elapsed >= STALL_BUFFERING_TIMEOUT_MS) {
+                    val midTrack = active.currentPosition >= STALL_MID_TRACK_POSITION_MS
+                    val timeout = if (midTrack) STALL_MID_TRACK_TIMEOUT_MS else STALL_BUFFERING_TIMEOUT_MS
+                    if (elapsed >= timeout) {
                         Log.w(TAG, "Playback stalled in STATE_BUFFERING for ${elapsed}ms, attempting seamless recovery")
                         bufferingStartedAtRealtimeMs = 0L
-                        if (attemptPlaybackRecovery(active, reason = "buffering_timeout", forceDisableOffload = false)) {
-                            scheduleStallWatchdog()
-                            return
-                        }
+                        attemptPlaybackRecovery(active, reason = "buffering_timeout", forceDisableOffload = midTrack)
                     }
                     scheduleStallWatchdog()
                 }
@@ -203,9 +209,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                             lastObservedPlayingMediaId = mediaId
                             lastObservedPlayingPosMs = pos
                             lastObservedPlayingAdvanceAtMs = now
-                            // 稳定前进超过 8 秒后清零该曲目的恢复计数。
-                            if (mediaId == stalledRecoveryMediaId && stalledRecoveryCount > 0 && pos > 8_000L) {
-                                stalledRecoveryCount = 0
+                            if (mediaId == stalledRecoveryMediaId && stalledRecoveryCount > 0) {
+                                if (recoveryProgressStartMs == C.TIME_UNSET) recoveryProgressStartMs = pos
+                                if (pos - recoveryProgressStartMs >= STALL_RECOVERY_PROGRESS_MS) {
+                                    stalledRecoveryCount = 0
+                                    recoveryProgressStartMs = C.TIME_UNSET
+                                }
                             }
                         } else if (
                             lastObservedPlayingAdvanceAtMs > 0L &&
@@ -398,9 +407,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             ) {
                 handler.post { refreshNotificationButtons() }
             }
+            // Issue #130: 播放顺序变化时持久化到 SharedPreferences
+            if (events.contains(Player.EVENT_REPEAT_MODE_CHANGED)) {
+                MeloXPlaybackModePreferences.setRepeatMode(this@MeloXPlaybackService, player.repeatMode)
+            }
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            playbackPositionRevision++
+            recoveryProgressStartMs = C.TIME_UNSET
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
                 com.lladlam.melox.usb.MeloXUsbAudioSession.onSeek()
             }
@@ -419,12 +434,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (isPlaying) {
                 player?.let(::markSongActuallyPlayed)
                 scheduleStallWatchdog()
-            } else if (player?.playWhenReady != true) {
-                cancelStallWatchdog()
+            } else {
+                recoveryProgressStartMs = C.TIME_UNSET
+                if (player?.playWhenReady != true) cancelStallWatchdog()
             }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            playbackPositionRevision++
             if (playWhenReady) {
                 scheduleStallWatchdog()
             } else {
@@ -483,6 +500,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            playbackPositionRevision++
+            Log.d(TAG, "Current item changed: mediaId=${mediaItem?.mediaId} index=${player?.currentMediaItemIndex} reason=$reason")
             recommendationSeed = null
             recommendationRetrySeed = null
             recommendationRetryAfterRealtimeMs = 0L
@@ -493,6 +512,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             lastObservedPlayingPosMs = C.TIME_UNSET
             lastObservedPlayingAdvanceAtMs = SystemClock.elapsedRealtime()
             if (mediaItem?.mediaId != stalledRecoveryMediaId) {
+                playbackRecoveryJob?.cancel()
                 stalledRecoveryMediaId = mediaItem?.mediaId
                 stalledRecoveryCount = 0
             }
@@ -987,9 +1007,19 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PREVIOUS -> player?.let { player ->
+                // Issue #137: 防止高频切歌引发 ExoPlayer 状态混乱
+                val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                if (nowRealtimeMs - lastSkipRealtimeMs < 300L) return@let
+                lastSkipRealtimeMs = nowRealtimeMs
                 if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem() else player.seekTo(0L)
             }
-            ACTION_NEXT -> player?.seekToNextMediaItem()
+            ACTION_NEXT -> player?.let { player ->
+                // Issue #137: 防止高频切歌引发 ExoPlayer 状态混乱
+                val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                if (nowRealtimeMs - lastSkipRealtimeMs < 300L) return@let
+                lastSkipRealtimeMs = nowRealtimeMs
+                player.seekToNextMediaItem()
+            }
             ACTION_TOGGLE_PLAYBACK -> player?.let { player ->
                 if (player.isPlaying) player.pause() else player.play()
             }
@@ -1433,6 +1463,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             .apply {
                 setAudioAttributes(audioAttributes, managesAudioFocus)
                 setHandleAudioBecomingNoisy(managesAudioFocus)
+                // Issue #130: 恢复上次的播放顺序
+                repeatMode = MeloXPlaybackModePreferences.repeatMode(this@MeloXPlaybackService)
                 if (observesSession) {
                     addListener(playerListener)
                     addAudioOffloadListener(
@@ -1481,14 +1513,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     /**
      * 播放中途断流/过期/卡死时的自动断点续播恢复：
-     * - 第 1 次：作废该曲目的 URL 缓存、清理可能截断的媒体缓存分片并从断点无缝续播；
-     * - 第 2 次（或显式指定）：同时临时关闭该曲目 AudioOffload 走软解兜底。
+     * 作废直链并清理当前资源的缓存，再重建加载任务。播放中途卡住时优先绕过 Audio Offload。
      */
     private fun attemptPlaybackRecovery(
         active: ExoPlayer,
         reason: String,
         forceDisableOffload: Boolean,
     ): Boolean {
+        if (!active.playWhenReady) return false
+        if (playbackRecoveryJob?.isActive == true) return true
         val item = active.currentMediaItem ?: return false
         val mediaId = item.mediaId
         if (mediaId != stalledRecoveryMediaId) {
@@ -1500,41 +1533,38 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             return false
         }
         stalledRecoveryCount++
+        recoveryProgressStartMs = C.TIME_UNSET
         val attempt = stalledRecoveryCount
         val resumeIndex = active.currentMediaItemIndex
         val resumePosMs = active.currentPosition.coerceAtLeast(0L)
-        val uri = item.localConfiguration?.uri
+        val revision = playbackPositionRevision
         val disableOffload = forceDisableOffload || attempt >= 2
 
         Log.w(TAG, "Recovering playback mediaId=$mediaId attempt=$attempt/$MAX_STALL_RECOVERIES_PER_TRACK pos=${resumePosMs}ms reason=$reason disableOffload=$disableOffload")
 
-        if (disableOffload) {
-            offloadBypassedMediaId = mediaId
-            syncAudioOffloadPolicy(active)
-        }
-
-        // 先作废失效直链缓存（内存操作极快）并异步清理可能半截损坏的磁盘缓存分片，再立刻断点续播。
-        val reportedUri = runCatching { uri?.let(playbackResolver::resolveReportedUri) }.getOrNull()
-        playbackResolver.invalidate(uri)
-        val cacheFragments = buildList {
-            uri?.lastPathSegment?.takeIf(String::isNotBlank)?.let { seg ->
-                if (seg.all(Char::isDigit)) add(":$seg:")
+        playbackResolver.invalidate(item.localConfiguration?.uri)
+        playbackRecoveryJob = serviceScope.launch {
+            if (item.localConfiguration != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { mediaPrefetcher.remove(item) }
+                        .onFailure { Log.w(TAG, "Unable to clear playback cache for mediaId=$mediaId", it) }
+                }
             }
-            reportedUri?.toString()?.takeIf { it.startsWith("http") }?.let(::add)
-        }
-        if (cacheFragments.isNotEmpty()) {
-            serviceScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { MeloXMediaCache.removeMatching(this@MeloXPlaybackService, cacheFragments) }
-            }
-        }
-
-        handler.post {
-            val target = player ?: return@post
-            if (target.currentMediaItem?.mediaId != mediaId) return@post
+            // A pause, seek, track change or AutoMix handoff takes precedence over a pending retry.
+            if (player !== active || playbackPositionRevision != revision || !active.playWhenReady ||
+                active.currentMediaItemIndex != resumeIndex || active.currentMediaItem?.mediaId != mediaId ||
+                (reason == "buffering_timeout" && active.isPlaying)
+            ) return@launch
             runCatching {
-                target.seekTo(resumeIndex, resumePosMs)
-                target.prepare()
-                target.play()
+                if (disableOffload) {
+                    offloadBypassedMediaId = mediaId
+                    syncAudioOffloadPolicy(active)
+                }
+                // prepare() only restarts an idle player. A seek alone can reuse the stalled load.
+                active.stop()
+                active.seekTo(resumeIndex, resumePosMs)
+                active.prepare()
+                active.play()
             }.onFailure {
                 Log.e(TAG, "Playback recovery seek/prepare failed", it)
             }
@@ -2244,7 +2274,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (shouldClearLegacySystemLyrics(currentItem.mediaId)) {
             restoreSystemLyricsMetadata(active)
             resetSystemLyrics(null)
-            getSystemService(NotificationManager::class.java).cancel(LYRICS_NOTIFICATION_ID)
+            clearLyricsNotification()
             return
         }
         mediaId ?: return
@@ -2252,7 +2282,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             restoreSystemLyricsMetadata(active)
             superLyricPublisher?.stop()
             colorOsLyricsPublisher?.setLyrics(null, null)
-            (getSystemService(NotificationManager::class.java)).cancel(LYRICS_NOTIFICATION_ID)
+            clearLyricsNotification()
             return
         }
         if (systemLyricsMediaId != mediaId) resetSystemLyrics(currentItem)
@@ -2346,11 +2376,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             (!MeloXSettingsRuntime.lyricNotificationBackgroundOnly || !MeloXAppVisibility.isForeground) &&
                 (!MeloXSettingsRuntime.lyricNotificationDismissWhenPaused || active.isPlaying)
         if (effectiveNotification && notificationAllowedByScene) postLyricsNotification(line, nextLine, original) else {
-            getSystemService(NotificationManager::class.java).cancel(LYRICS_NOTIFICATION_ID)
+            clearLyricsNotification()
         }
     }
 
     private fun loadSystemLyrics(mediaId: String, item: MediaItem) {
+        systemLyricsJob?.cancel()
         systemLyricsMediaId = mediaId
         systemLyricsOriginalMetadata = item.mediaMetadata
         systemLyricsJob = serviceScope.launch {
@@ -2373,6 +2404,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     )
                 }.getOrNull()
             }
+            ensureActive()
             if (systemLyricsMediaId == mediaId) systemLyricsDocument = loaded
             systemLyricsJob = null
         }
@@ -2515,6 +2547,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }.onFailure { Log.w(TAG, "Unable to publish optional Super Island lyrics", it) }
         }
         getSystemService(NotificationManager::class.java).notify(LYRICS_NOTIFICATION_ID, notification)
+        lyricsNotificationPosted = true
+    }
+
+    private fun clearLyricsNotification() {
+        if (!lyricsNotificationPosted) return
+        getSystemService(NotificationManager::class.java).cancel(LYRICS_NOTIFICATION_ID)
+        lyricsNotificationPosted = false
     }
 
     private fun renderNotificationTemplate(template: String, lyric: String, metadata: MediaMetadata): String =
@@ -3387,7 +3426,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val ANALYSIS_NOTIFICATION_ID = 1004
         const val STALL_WATCHDOG_INTERVAL_MS = 2_000L
         const val STALL_BUFFERING_TIMEOUT_MS = 12_000L
+        const val STALL_MID_TRACK_POSITION_MS = 5_000L
+        const val STALL_MID_TRACK_TIMEOUT_MS = 5_000L
         const val STALL_FROZEN_PLAYING_TIMEOUT_MS = 6_000L
+        const val STALL_RECOVERY_PROGRESS_MS = 8_000L
         const val MAX_STALL_RECOVERIES_PER_TRACK = 2
     }
 }

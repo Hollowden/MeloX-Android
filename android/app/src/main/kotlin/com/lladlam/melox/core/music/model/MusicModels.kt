@@ -182,6 +182,7 @@ data class MusicPlaylistSummary(
     val trackCount: Int? = null,
     val playCount: Long? = null,
     val isEditable: Boolean? = null,
+    val isSystemFavorites: Boolean = false,
 )
 
 data class MusicPlaylistDetail(

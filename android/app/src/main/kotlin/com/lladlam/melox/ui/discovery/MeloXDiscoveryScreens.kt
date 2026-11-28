@@ -131,6 +131,7 @@ import com.lladlam.melox.core.music.provider.HomeFeedCapability
 import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXLegacyUiBridge
 import com.lladlam.melox.core.music.provider.PlaylistCapability
+import com.lladlam.melox.core.music.provider.PersonalDailyPlaylistCapability
 import com.lladlam.melox.core.music.provider.RankingCapability
 import com.lladlam.melox.core.music.provider.UserLibraryCapability
 import com.lladlam.melox.core.recommendation.LocalRecommendationStore
@@ -345,12 +346,15 @@ internal data class HomeAccountUi(
     val onClick: (() -> Unit)? = null,
 )
 
+private data class HomeFavorite(val collection: DiscoveryCollection, val firstSongArtwork: String?)
+
 internal sealed interface HomeBlock {
     data object QuickActions : HomeBlock
     data class Collections(
         val title: String,
         val trailing: String,
         val values: List<DiscoveryCollection>,
+        val dailyRecommendations: Boolean = false,
     ) : HomeBlock
     data class Tracks(
         val title: String,
@@ -418,6 +422,21 @@ private fun NeteaseHomeDataScreen(
     var localRecommendations by rememberRetainedPageState { mutableStateOf(emptyList<com.lladlam.melox.core.recommendation.LocalRecommendationItem>()) }
     var localCandidates by rememberRetainedPageState { mutableStateOf(emptyList<MusicTrack>()) }
     val homeCacheKey = "${session.cookie.hashCode()}_${MeloXSettingsRuntime.musicArea}_${MeloXSettingsRuntime.podcastsEnabled}"
+    val userId = session.profile?.userId
+    val favoritesEnabled = MeloXSettingsRuntime.homePinFavorites &&
+        MeloXSettingsRuntime.pageAppearance == MeloXPageAppearance.Sonify && session.isLoggedIn
+    var favorite by remember(session.cookie, userId) { mutableStateOf<HomeFavorite?>(null) }
+    LaunchedEffect(favoritesEnabled, userId, session.cookie, refreshing) {
+        if (!favoritesEnabled || userId == null || refreshing) return@LaunchedEffect
+        if (favorite == null) {
+            val snapshot = cache.loadSnapshot(userId)
+            val liked = snapshot?.playlists?.firstOrNull { it.specialType == 5 }
+            if (liked != null) favorite = HomeFavorite(DiscoveryCollection.Netease(liked), snapshot.likedSongs.firstOrNull()?.artworkUrl)
+        }
+        runCatching { client.likedPlaylistPreview(userId) }.onSuccess { preview ->
+            favorite = preview?.let { HomeFavorite(DiscoveryCollection.Netease(it.summary), it.songs.firstOrNull()?.artworkUrl) }
+        }
+    }
 
     // A request running during recreation was cancelled; the restored skeleton
     // must not stay "loaded but empty" forever.
@@ -451,7 +470,7 @@ private fun NeteaseHomeDataScreen(
             }
             songList = updated
             overlaySongList = updated
-            if (songs.isNotEmpty()) quickActionCache = quickActionCache + (action to songs)
+            if (songs.isNotEmpty()) quickActionCache = quickActionCache + (homeActionCacheKey(action) to songs)
         }
     }
 
@@ -504,7 +523,7 @@ private fun NeteaseHomeDataScreen(
                 when (section) {
                     "QuickActions" -> if (MeloXSettingsRuntime.homeQuickActionsEnabled) add(HomeBlock.QuickActions)
                     "Playlists" -> if (MeloXSettingsRuntime.homePlaylistsEnabled && value.playlists.isNotEmpty()) {
-                        add(HomeBlock.Collections("每日推荐", stringResource(R.string.home_pull_to_refresh), value.playlists.map { DiscoveryCollection.Netease(it) }))
+                        add(HomeBlock.Collections("每日推荐", stringResource(R.string.home_pull_to_refresh), value.playlists.map { DiscoveryCollection.Netease(it) }, dailyRecommendations = true))
                     }
                     "NewSongs" -> if (MeloXSettingsRuntime.homeNewSongsEnabled && value.newSongs.isNotEmpty()) {
                         add(HomeBlock.Tracks(stringResource(R.string.home_for_you), stringResource(R.string.home_new_songs), value.newSongs.map { DiscoveryTrack.Netease(it) }))
@@ -583,6 +602,8 @@ private fun NeteaseHomeDataScreen(
             onRefresh = { refresh(true) },
             onOpenSettings = onOpenSettings,
             activeAction = activeAction,
+            favorite = favorite.takeIf { favoritesEnabled },
+            personalDailyAvailable = session.isLoggedIn,
             onQuickAction = quickAction@ { action ->
                 when (action) {
                     "听歌识曲" -> {
@@ -624,7 +645,8 @@ private fun NeteaseHomeDataScreen(
                     overlaySongList = pending
                 }
                 scope.launch {
-                    quickActionCache[action]?.takeIf(List<SearchSong>::isNotEmpty)?.let { songs ->
+                    val cacheKey = homeActionCacheKey(action)
+                    quickActionCache[cacheKey]?.takeIf(List<SearchSong>::isNotEmpty)?.let { songs ->
                         if (action in HomeSongListActions) {
                             val list = HomeSongList(
                                 title = action,
@@ -686,7 +708,7 @@ private fun NeteaseHomeDataScreen(
                             else -> emptyList()
                         }
                     }.onSuccess { songs ->
-                        if (songs.isNotEmpty()) quickActionCache = quickActionCache + (action to songs)
+                        if (songs.isNotEmpty()) quickActionCache = quickActionCache + (cacheKey to songs)
                         if (action in HomeSongListActions) {
                             // 已推入页面但结果是空的：把转圈换成提示，别停在那里。
                             val list = if (songs.isNotEmpty()) {
@@ -794,6 +816,9 @@ private fun NeteaseHomeDataScreen(
 }
 
 private val HomeSongListActions = setOf("每日推荐", "热歌榜", "私人雷达")
+
+private fun homeActionCacheKey(action: String): String =
+    if (action == "每日推荐") "$action:${MeloXDailyClock.todayKey()}" else action
 
 @Composable
 private fun HomeOverlayPage(
@@ -1006,14 +1031,42 @@ private fun ProviderHomeDataScreen(
     // overlayCollection 保留到退场过渡跑完，否则退场期间 content lambda 已取到 null，
     // 那个过渡在演一个空壳 ⇒「没有返回动画」。
     var overlayCollection by remember(source) { mutableStateOf(selectedCollection) }
+    val favoritesEnabled = MeloXSettingsRuntime.homePinFavorites &&
+        MeloXSettingsRuntime.pageAppearance == MeloXPageAppearance.Sonify
+    val accountId = account?.id
+    val dailyProvider = provider as? PersonalDailyPlaylistCapability
+    val dailyEnabled = MeloXSettingsRuntime.homePinDaily &&
+        MeloXSettingsRuntime.pageAppearance == MeloXPageAppearance.Sonify
+    val today = MeloXDailyClock.todayKey()
+    var dailyPlaylist by remember(source, accountId, today) { mutableStateOf<DiscoveryCollection?>(null) }
+    LaunchedEffect(dailyEnabled, source, accountId, today, refreshing) {
+        if (!dailyEnabled || dailyProvider == null || accountId == null || refreshing) return@LaunchedEffect
+        runCatching { dailyProvider.personalDailyPlaylist() }.onSuccess { playlist ->
+            dailyPlaylist = playlist?.let { DiscoveryCollection.ProviderPlaylist(it) }
+        }
+    }
+    var favorite by remember(source, accountId) { mutableStateOf<HomeFavorite?>(null) }
+    LaunchedEffect(favoritesEnabled, source, accountId, refreshing) {
+        if (!favoritesEnabled || accountId == null || refreshing || library == null || provider !is PlaylistCapability) return@LaunchedEffect
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val playlists = library.userPlaylists(page = 1, pageSize = 50).items
+                val liked = playlists.firstOrNull { it.isSystemFavorites }
+                    ?: playlists.firstOrNull { it.title.trim() in setOf("我喜欢", "我喜欢的音乐", "我喜欢的歌曲", "我喜欢听", "我的最爱", "我喜歡", "我喜歡的音樂", "我喜歡的歌曲", "我喜歡聽") }
+                    ?: return@withContext null
+                val artwork = runCatching { provider.playlistDetail(liked, pageSize = 1).tracks.firstOrNull()?.artworkUrl }.getOrNull()
+                HomeFavorite(DiscoveryCollection.ProviderPlaylist(liked), artwork)
+            }
+        }.onSuccess { favorite = it }
+    }
 
     fun refresh() {
-        if (refreshing || home == null) return
+        if (refreshing || (home == null && library == null)) return
         scope.launch {
             refreshing = true
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val feedResult = home.homeFeed(playlistLimit = 12, newSongLimit = 16, rankingLimit = 10)
+                    val feedResult = home?.homeFeed(playlistLimit = 12, newSongLimit = 16, rankingLimit = 10)
                     val accountResult = runCatching { library?.accountSummary() }.getOrNull()
                     feedResult to accountResult
                 }
@@ -1039,7 +1092,7 @@ private fun ProviderHomeDataScreen(
     val blocks = feed?.let { value ->
         buildList<HomeBlock> {
             if (provider is PlaylistCapability && value.recommendedPlaylists.isNotEmpty()) {
-                add(HomeBlock.Collections("每日推荐", source.displayName, value.recommendedPlaylists.map { DiscoveryCollection.ProviderPlaylist(it) }))
+                add(HomeBlock.Collections("每日推荐", source.displayName, value.recommendedPlaylists.map { DiscoveryCollection.ProviderPlaylist(it) }, dailyRecommendations = true))
             }
             if (value.newSongs.isNotEmpty()) {
                 add(HomeBlock.Tracks(stringResource(R.string.home_for_you), stringResource(R.string.home_new_songs), value.newSongs.map { DiscoveryTrack.Provider(it) }))
@@ -1088,6 +1141,8 @@ private fun ProviderHomeDataScreen(
                 onRefresh = ::refresh,
                 onOpenSettings = onOpenSettings,
                 activeAction = null,
+                favorite = favorite.takeIf { favoritesEnabled && accountId != null },
+                personalDailyPlaylist = dailyPlaylist.takeIf { dailyEnabled && accountId != null },
                 onQuickAction = { action ->
                     when (action) {
                         "听歌识曲" -> onOpenTool("Recognition")
@@ -1136,6 +1191,9 @@ private fun MeloXHomeLayout(
     activeAction: String?,
     onQuickAction: (String) -> Unit,
     onCollection: (DiscoveryCollection) -> Unit,
+    favorite: HomeFavorite? = null,
+    personalDailyAvailable: Boolean = false,
+    personalDailyPlaylist: DiscoveryCollection? = null,
     // 当前打开的 collection key。被打开的那张卡片必须「退出」，否则
     // sharedElement 没有 enter/exit 可配对，封面不会 morph（官方范式）。
     selectedCollectionKey: String? = null,
@@ -1172,14 +1230,40 @@ private fun MeloXHomeLayout(
             }
         }
         val recommendedTracks = SonifyHomeRecommendationStore.tracks
+        val favoriteCard = favorite?.let {
+            val customCover = MeloXSettingsRuntime.homeFavoriteCoverPath
+                .takeIf(String::isNotBlank)?.let { path -> android.net.Uri.fromFile(java.io.File(path)).toString() }
+            SonifyHomeCollection(
+                key = "pinned-favorites:${source.name}",
+                title = stringResource(R.string.home_pinned_favorites),
+                subtitle = source.displayName,
+                artworkUrl = customCover ?: it.firstSongArtwork ?: it.collection.artworkUrl,
+                onClick = { onCollection(it.collection) },
+                placeholderIcon = MeloXSymbol.Heart,
+            )
+        }
+        val dailyCard = if (MeloXSettingsRuntime.homePinDaily && (personalDailyAvailable || personalDailyPlaylist != null)) {
+            SonifyHomeCollection(
+                key = "pinned-daily:${source.name}",
+                title = stringResource(R.string.home_action_daily),
+                subtitle = source.displayName,
+                artworkUrl = personalDailyPlaylist?.artworkUrl,
+                onClick = {
+                    if (personalDailyPlaylist == null) onQuickAction("每日推荐")
+                    else onCollection(personalDailyPlaylist)
+                },
+                placeholderIcon = MeloXSymbol.Calendar,
+            )
+        } else null
         val sections = buildList {
-            if (recommendedTracks.isNotEmpty()) {
+            if (recommendedTracks.isNotEmpty() || favoriteCard != null) {
                 val queue = recommendedTracks.map { DiscoveryTrack.Provider(it) }
                 add(
                     SonifyHomeSection.Recommend(
                         title = "为你推荐",
                         subtitle = "来自${source.displayName}",
                         tracks = recommendedTracks,
+                        pinned = favoriteCard,
                         onPlay = { clicked, _ ->
                             queue.firstOrNull { it.track.id == clicked.id }?.let { selected ->
                                 playDiscoveryQueue(context, queue, selected)
@@ -1187,6 +1271,9 @@ private fun MeloXHomeLayout(
                         },
                     ),
                 )
+            }
+            if (dailyCard != null && homeBlocks.none { it is HomeBlock.Collections && it.dailyRecommendations }) {
+                add(SonifyHomeSection.Collections(dailyCard.title, listOf(dailyCard)))
             }
             homeBlocks.forEach { block ->
                 when (block) {
@@ -1208,7 +1295,7 @@ private fun MeloXHomeLayout(
                         add(
                             SonifyHomeSection.Collections(
                                 title = block.title,
-                                items = block.values.map { collection ->
+                                items = (if (block.dailyRecommendations) listOfNotNull(dailyCard) else emptyList()) + block.values.map { collection ->
                                     SonifyHomeCollection(
                                         key = collection.key,
                                         title = collection.title,

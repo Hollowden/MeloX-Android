@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
@@ -90,6 +91,7 @@ import com.lladlam.melox.playback.MeloXAutoMixTransitionRuntime
 import com.lladlam.melox.playback.MeloXPlaybackModeRuntime
 import com.lladlam.melox.playback.PlaybackCommands
 import com.lladlam.melox.playback.PlaybackTrackIdentity
+import com.lladlam.melox.lan.MeloXLanRuntime
 import com.lladlam.melox.core.music.model.MusicArtistRef
 import com.lladlam.melox.core.music.model.MusicAlbumRef
 import com.lladlam.melox.core.music.model.MusicResourceId
@@ -504,13 +506,21 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
     }
 
     /**
-     * The playback clock is the only state that needs polling. Queue and metadata
-     * updates arrive through Player.Events; rebuilding them here made every clock
-     * tick walk both the Media3 timeline and the Compose download list.
+     * Poll the clock and reconcile a changed item if its controller event was missed.
+     * The queue is rebuilt only when the event or this fallback detects a change.
      */
     internal fun refreshProgress() {
         val player = controller ?: return
-        if (player.currentMediaItem == null) return
+        val currentMediaId = player.currentMediaItem?.mediaId
+        if (currentMediaId == null) {
+            if (mediaId != null) scheduleDeferredMediaClear(player)
+            return
+        }
+        if (currentMediaId != mediaId || player.currentMediaItemIndex != currentIndex) {
+            android.util.Log.w("MeloXPlayerUi", "Resyncing current item: displayed=$mediaId controller=$currentMediaId index=${player.currentMediaItemIndex}")
+            refresh()
+            scheduleQueueRebuild(player)
+        }
         isPlaying = player.isPlaybackActiveForUi()
         positionMs = player.currentPosition.coerceAtLeast(0L)
         durationMs = player.duration
@@ -522,25 +532,17 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
         // recordPlayback() 内部会 readFeatures()（最多 2000 条 JSON 反序列化）→ 改 →
         // writeFeatures()（重新序列化 + prefs apply 全量重写 local_recommendation.xml），
         // 整段跑在主线程会卡 100~250ms ⇒ 一律挪到 IO 线程。
-        val currentMediaId = player.currentMediaItem?.mediaId
         if (isPlaying && recordedMediaId != currentMediaId) {
             recordedMediaId = currentMediaId
             val recordTitle = title
             val recordArtist = artist
-            if (currentMediaId != null) {
-                artworkScope.launch {
-                    runCatching {
-                        LocalRecommendationStore.recordPlayback(
-                            appContext,
-                            currentMediaId,
-                            recordTitle,
-                            recordArtist,
-                        )
-                        if (LocalRecommendationStore.isAlgorithmEnabled(appContext) &&
-                            LocalRecommendationStore.hasPersonalizationConsent(appContext)
-                        ) {
-                            LocalRecommendationEngine.start(appContext)
-                        }
+            artworkScope.launch {
+                runCatching {
+                    LocalRecommendationStore.recordPlayback(appContext, currentMediaId, recordTitle, recordArtist)
+                    if (LocalRecommendationStore.isAlgorithmEnabled(appContext) &&
+                        LocalRecommendationStore.hasPersonalizationConsent(appContext)
+                    ) {
+                        LocalRecommendationEngine.start(appContext)
                     }
                 }
             }
@@ -563,6 +565,15 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
                 }
             }
         }
+    }
+
+    internal fun controllerTrackIsStale(): Boolean {
+        if (MeloXAutoMixTransitionRuntime.active || DlnaSession.active) return false
+        val player = controller ?: return false
+        val serviceTrack = MeloXLanRuntime.snapshot()?.takeIf { it.ready }?.trackId ?: return false
+        val controllerTrack = PlaybackTrackIdentity.fromMediaItem(player.currentMediaItem)
+            ?.let { "${it.sourceId.value}:${it.value}" }
+        return controllerTrack != serviceTrack
     }
 
     private fun scheduleDeferredMediaClear(player: Player) {
@@ -757,6 +768,7 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
                 }
             }
             PlaybackCommands.prioritizeManualQueue(player)
+            android.util.Log.d("MeloXPlayerUi", "Next requested: displayed=$mediaId controller=${player.currentMediaItem?.mediaId} index=${player.currentMediaItemIndex} hasNext=${player.hasNextMediaItem()}")
             player.seekToNextMediaItem()
         }
     }
@@ -1174,18 +1186,34 @@ fun rememberMeloXPlaybackUiState(
 ): MeloXPlaybackUiState {
     val context = LocalContext.current.applicationContext
     val state = remember(context) { MeloXPlaybackUiState(context) }
+    var connectionAttempt by remember(context) { mutableIntStateOf(0) }
 
-    DisposableEffect(context, connectionEnabled) {
+    DisposableEffect(context, connectionEnabled, connectionAttempt) {
         if (!connectionEnabled) return@DisposableEffect onDispose {}
-        val future = runCatching {
-            val token = SessionToken(context, ComponentName(context, MeloXPlaybackService::class.java))
-            MediaController.Builder(context, token).buildAsync()
-        }.getOrElse {
-            android.util.Log.w("MeloXPlayerUi", "Unable to connect to playback service", it)
-            return@DisposableEffect onDispose {}
-        }
         val handler = Handler(Looper.getMainLooper())
         var disposed = false
+        val reconnect = Runnable { if (!disposed) connectionAttempt++ }
+        val future = runCatching {
+            val token = SessionToken(context, ComponentName(context, MeloXPlaybackService::class.java))
+            MediaController.Builder(context, token)
+                .setListener(object : MediaController.Listener {
+                    override fun onDisconnected(controller: MediaController) {
+                        if (disposed) return
+                        state.unbind(releaseController = false)
+                        android.util.Log.w("MeloXPlayerUi", "Playback controller disconnected; reconnecting")
+                        handler.removeCallbacks(reconnect)
+                        handler.postDelayed(reconnect, 500L)
+                    }
+                })
+                .buildAsync()
+        }.getOrElse {
+            android.util.Log.w("MeloXPlayerUi", "Unable to connect to playback service", it)
+            handler.postDelayed(reconnect, 1_500L)
+            return@DisposableEffect onDispose {
+                disposed = true
+                handler.removeCallbacks(reconnect)
+            }
+        }
         var released = false
         fun releaseConnection() {
             if (!released) {
@@ -1203,6 +1231,8 @@ fun rememberMeloXPlaybackUiState(
                             runCatching { state.unbind(releaseController = false) }
                             releaseConnection()
                             android.util.Log.w("MeloXPlayerUi", "Unable to initialize playback controller", it)
+                            handler.removeCallbacks(reconnect)
+                            handler.postDelayed(reconnect, 1_500L)
                         }
                 }
             },
@@ -1211,6 +1241,7 @@ fun rememberMeloXPlaybackUiState(
 
         onDispose {
             disposed = true
+            handler.removeCallbacks(reconnect)
             runCatching { state.unbind(releaseController = false) }
                 .onFailure { android.util.Log.w("MeloXPlayerUi", "Unable to unbind playback controller", it) }
             // releaseFuture also handles a controller that connects after
@@ -1277,10 +1308,22 @@ fun rememberMeloXPlaybackUiState(
     //   选周期（60ms / 500ms）+ 退后台零帧挂起。原地只留这段说明，避免下次有人以为
     //   「这里原本还有一条 60ms」而再补一条 —— 全文件**只有一条**音量轮询。
 
-    LaunchedEffect(state.isPlaying, state.mediaId, transitionActive) {
+    LaunchedEffect(connectionEnabled, connectionAttempt, state.isPlaying, state.mediaId, transitionActive) {
+        var staleSinceMs: Long? = null
         while (true) {
             if (!transitionActive) {
                 state.refreshProgress()
+            }
+            if (connectionEnabled && !transitionActive && MeloXAppVisibility.isForeground && state.controllerTrackIsStale()) {
+                val now = SystemClock.elapsedRealtime()
+                val firstMismatch = staleSinceMs ?: now.also { staleSinceMs = it }
+                if (now - firstMismatch >= 1_500L) {
+                    android.util.Log.w("MeloXPlayerUi", "Playback controller reports a stale item; reconnecting")
+                    connectionAttempt++
+                    return@LaunchedEffect
+                }
+            } else {
+                staleSinceMs = null
             }
             delay(if (transitionActive) 300L else if (state.isPlaying) 500L else 1_000L)
         }

@@ -24,6 +24,7 @@ import com.lladlam.melox.core.music.provider.MusicCapability
 import com.lladlam.melox.core.music.provider.MusicProvider
 import com.lladlam.melox.core.music.provider.PlaybackCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
+import com.lladlam.melox.core.music.provider.PersonalDailyPlaylistCapability
 import com.lladlam.melox.core.music.provider.PlaylistWriteCapability
 import com.lladlam.melox.core.music.provider.RankingCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
@@ -53,6 +54,7 @@ class KugouLiteProvider(
     LyricsCapability,
     PlaybackCapability,
     HomeFeedCapability,
+    PersonalDailyPlaylistCapability,
     UserLibraryCapability,
     PlaylistCapability,
     PlaylistWriteCapability,
@@ -71,6 +73,7 @@ class KugouLiteProvider(
         MusicCapability.Albums,
         MusicCapability.Artists,
         MusicCapability.HomeRecommendations,
+        MusicCapability.DailyRecommendations,
         MusicCapability.Rankings,
     )
 
@@ -82,6 +85,7 @@ class KugouLiteProvider(
         persistDfid = persistDfid,
         onAuthExpired = onAuthExpired,
     )
+    private val discovery = KugouDiscoveryClient(sessionProvider, httpClient, source)
 
     override suspend fun searchSongs(query: String, page: Int, pageSize: Int): MusicPage<MusicTrack> =
         api.searchSongs(query, page, pageSize)
@@ -128,6 +132,8 @@ class KugouLiteProvider(
 
     override suspend fun accountSummary(): MusicAccountSummary? = api.accountSummary()
 
+    override suspend fun personalDailyPlaylist(): MusicPlaylistSummary? = discovery.personalDailyPlaylist()
+
     override suspend fun userPlaylists(page: Int, pageSize: Int): MusicPage<MusicPlaylistSummary> =
         api.userPlaylists(page, pageSize)
 
@@ -135,7 +141,13 @@ class KugouLiteProvider(
         playlist: MusicPlaylistSummary,
         page: Int,
         pageSize: Int,
-    ): MusicPlaylistDetail = api.playlistDetail(playlist, page, pageSize)
+    ): MusicPlaylistDetail = if (playlist.id.source == source && playlist.id.value.startsWith("daily:")) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            discovery.dailyPlaylistDetail(playlist)
+        }
+    } else {
+        api.playlistDetail(playlist, page, pageSize)
+    }
 
     override suspend fun writablePlaylists(
         page: Int,

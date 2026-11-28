@@ -193,6 +193,40 @@ class QQMusicApiClient(
         )
     }
 
+    suspend fun personalDailyPlaylist(): MusicPlaylistSummary? = withContext(Dispatchers.IO) {
+        if (!sessionProvider().isLoggedIn) return@withContext null
+        val data = postMusicu(
+            module = "music.recommend.RecommendFeed",
+            method = "get_recommend_feed",
+            param = JSONObject()
+                .put("direction", 0)
+                .put("page", 1)
+                .put("v_cache", JSONArray())
+                .put("v_uniq", JSONArray())
+                .put("s_num", 0),
+        )
+        val shelves = data.optJSONArray("v_shelf") ?: return@withContext null
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val today = java.time.LocalDate.now(zone)
+        val candidates = buildList {
+            for (shelf in 0 until shelves.length()) {
+                val niches = shelves.optJSONObject(shelf)?.optJSONArray("v_niche") ?: continue
+                for (niche in 0 until niches.length()) {
+                    val cards = niches.optJSONObject(niche)?.optJSONArray("v_card") ?: continue
+                    for (index in 0 until cards.length()) {
+                        val card = cards.optJSONObject(index) ?: continue
+                        if (card.optInt("subtype") != 510) continue
+                        if (card.optLong("id") <= 0) continue
+                        val timestamp = card.optLong("time")
+                        if (timestamp > 0 && java.time.Instant.ofEpochSecond(timestamp).atZone(zone).toLocalDate() != today) continue
+                        parsePlaylist(card)?.let(::add)
+                    }
+                }
+            }
+        }
+        candidates.distinctBy { it.id }.singleOrNull()
+    }
+
     /**
      * RETIRED — do not wire this up again.
      *
@@ -451,6 +485,7 @@ class QQMusicApiClient(
             description = firstString(item, "desc", "description").takeIf(String::isNotBlank),
             trackCount = firstLong(item, "songnum", "songNum", "song_cnt").takeIf { it >= 0 }?.toInt(),
             playCount = firstLong(item, "listennum", "playCnt", "play_cnt").takeIf { it >= 0 },
+            isSystemFavorites = item.optInt("dirid", item.optInt("dirId", -1)) == QQ_LIKED_DIRECTORY_ID,
         )
     }
 

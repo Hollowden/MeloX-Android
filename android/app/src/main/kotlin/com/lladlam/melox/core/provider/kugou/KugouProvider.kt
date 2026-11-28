@@ -25,6 +25,7 @@ import com.lladlam.melox.core.music.provider.MusicCapability
 import com.lladlam.melox.core.music.provider.MusicProvider
 import com.lladlam.melox.core.music.provider.PlaybackCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
+import com.lladlam.melox.core.music.provider.PersonalDailyPlaylistCapability
 import com.lladlam.melox.core.music.provider.PlaylistWriteCapability
 import com.lladlam.melox.core.music.provider.RankingCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
@@ -40,6 +41,7 @@ class KugouProvider(
     LyricsCapability,
     PlaybackCapability,
     HomeFeedCapability,
+    PersonalDailyPlaylistCapability,
     UserLibraryCapability,
     PlaylistCapability,
     PlaylistWriteCapability,
@@ -59,6 +61,7 @@ class KugouProvider(
         MusicCapability.Albums,
         MusicCapability.Artists,
         MusicCapability.HomeRecommendations,
+        MusicCapability.DailyRecommendations,
         MusicCapability.Rankings,
     )
 
@@ -127,6 +130,8 @@ class KugouProvider(
 
     override suspend fun accountSummary(): MusicAccountSummary? = discovery.accountSummary()
 
+    override suspend fun personalDailyPlaylist(): MusicPlaylistSummary? = discovery.personalDailyPlaylist()
+
     override suspend fun userPlaylists(page: Int, pageSize: Int): MusicPage<MusicPlaylistSummary> =
         discovery.userPlaylists(page, pageSize)
 
@@ -143,7 +148,13 @@ class KugouProvider(
         playlist: MusicPlaylistSummary,
         page: Int,
         pageSize: Int,
-    ): MusicPlaylistDetail = playlists.detail(playlist, page, pageSize)
+    ): MusicPlaylistDetail = if (playlist.id.source == source && playlist.id.value.startsWith("daily:")) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            discovery.dailyPlaylistDetail(playlist)
+        }
+    } else {
+        playlists.detail(playlist, page, pageSize)
+    }
 
     override suspend fun writablePlaylists(page: Int, pageSize: Int): MusicPage<MusicPlaylistSummary> =
         playlistWrites.writablePlaylists(page, pageSize)

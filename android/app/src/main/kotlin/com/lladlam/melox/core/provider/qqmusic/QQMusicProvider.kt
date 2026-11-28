@@ -27,6 +27,7 @@ import com.lladlam.melox.core.music.provider.LocalAggregationCapability
 import com.lladlam.melox.core.music.provider.MusicCapability
 import com.lladlam.melox.core.music.provider.MusicProvider
 import com.lladlam.melox.core.music.provider.PlaybackCapability
+import com.lladlam.melox.core.music.provider.PersonalDailyPlaylistCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
 import com.lladlam.melox.core.music.provider.RankingCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
@@ -44,6 +45,7 @@ class QQMusicProvider(
     PlaybackCapability,
     FavoriteCapability,
     HomeFeedCapability,
+    PersonalDailyPlaylistCapability,
     UserLibraryCapability,
     PlaylistCapability,
     RankingCapability,
@@ -62,6 +64,7 @@ class QQMusicProvider(
         MusicCapability.Artists,
         MusicCapability.Favorites,
         MusicCapability.HomeRecommendations,
+        MusicCapability.DailyRecommendations,
         MusicCapability.Rankings,
     )
 
@@ -168,6 +171,8 @@ class QQMusicProvider(
     ): MusicHomeFeed = api.homeFeed(playlistLimit, newSongLimit, rankingLimit)
 
     override suspend fun accountSummary(): MusicAccountSummary? = api.accountSummary()
+
+    override suspend fun personalDailyPlaylist(): MusicPlaylistSummary? = api.personalDailyPlaylist()
 
     override suspend fun userPlaylists(page: Int, pageSize: Int): MusicPage<MusicPlaylistSummary> =
         api.userPlaylists(page, pageSize)

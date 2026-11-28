@@ -20,6 +20,30 @@ class KuwoPlaylistClient(
     httpClient: OkHttpClient = com.lladlam.melox.core.network.MeloXHttpClient.shared,
 ) {
     private val requests = KuwoRequestClient(httpClient)
+    private val dailyRequests = KuwoRequestClient(httpClient.newBuilder().followRedirects(false).build())
+
+    fun dailyPlaylistDetail(playlist: MusicPlaylistSummary): MusicPlaylistDetail {
+        val session = requireSession()
+        val response = dailyRequests.get(
+            baseUrl = "https://wapi.kuwo.cn",
+            path = "/openapi/v1/recommend/daily/main",
+            params = mapOf("num" to "50", "loginUid" to session.userId, "loginSid" to session.token),
+            headers = mapOf("User-Agent" to "${KuwoRequestClient.UserAgent} kuwopage"),
+        )
+        val groups = response.optJSONArray("child") ?: JSONArray()
+        val tracks = buildList {
+            for (group in 0 until groups.length()) {
+                val songs = groups.optJSONObject(group)?.optJSONArray("child") ?: continue
+                for (index in 0 until songs.length()) {
+                    val song = songs.optJSONObject(index) ?: continue
+                    val data = song.optJSONObject("data") ?: song.optJSONObject("musicdata") ?: continue
+                    parseTrack(data, song)?.let(::add)
+                }
+            }
+        }.distinctBy { it.id }.take(30)
+        if (tracks.isEmpty()) throw IOException("酷我音乐没有返回今日推荐歌曲")
+        return MusicPlaylistDetail(playlist, tracks, tracks.size.toLong())
+    }
 
     fun userPlaylists(page: Int = 1, pageSize: Int = 30): MusicPage<MusicPlaylistSummary> {
         val session = requireSession()
@@ -105,17 +129,19 @@ class KuwoPlaylistClient(
         )
     }
 
-    private fun parseTrack(item: JSONObject?): MusicTrack? {
+    private fun parseTrack(item: JSONObject?, dailyCard: JSONObject? = null): MusicTrack? {
         if (item == null) return null
         val mid = firstString(item, "rid", "musicrid", "DC_TARGETID", "id").removePrefix("MUSIC_").toLongOrNull()
             ?: return null
-        val title = firstString(item, "name", "songname", "title", "musicname").ifBlank { "未知歌曲" }
+        val title = firstString(item, "name", "songname", "title", "musicname")
+            .ifBlank { dailyCard?.optString("title").orEmpty() }.ifBlank { "未知歌曲" }
         val artistText = firstString(item, "artist", "artistname", "singer", "singername")
         val artists = artistText.split(Regex("\\s*(?:、|/|&|,|;|；)\\s*"))
             .map(String::trim).filter(String::isNotBlank)
             .ifEmpty { listOf("未知歌手") }
             .map { name -> MusicArtistRef(name = name) }
-        val artwork = firstString(item, "albumpic", "album_pic", "pic", "picurl").toArtworkUrl()
+        val artwork = firstString(item, "albumpic", "album_pic", "pic", "picurl", "img")
+            .ifBlank { dailyCard?.optString("img").orEmpty() }.toArtworkUrl()
         val album = firstString(item, "album", "albumname").takeIf(String::isNotBlank)?.let {
             MusicAlbumRef(name = it, artworkUrl = artwork)
         }

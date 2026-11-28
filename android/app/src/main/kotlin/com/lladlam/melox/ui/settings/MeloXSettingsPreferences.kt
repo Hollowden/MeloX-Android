@@ -411,6 +411,12 @@ object MeloXSettingsRuntime {
         internal set
     var homeQuickActionsEnabled by mutableStateOf(true)
         internal set
+    var homePinFavorites by mutableStateOf(false)
+        internal set
+    var homePinDaily by mutableStateOf(false)
+        internal set
+    var homeFavoriteCoverPath by mutableStateOf("")
+        internal set
     var homePlaylistsEnabled by mutableStateOf(true)
         internal set
     var homeNewSongsEnabled by mutableStateOf(true)
@@ -729,6 +735,9 @@ object MeloXSettingsRuntime {
         autoSyncWordLyricsEnabled = MeloXSettingsPreferences.boolean(app, "autosync_word_lyrics_enabled", false)
         homeTabEnabled = MeloXSettingsPreferences.boolean(app, "tab_home", true)
         homeQuickActionsEnabled = MeloXSettingsPreferences.boolean(app, "home_quick_actions", true)
+        homePinFavorites = MeloXSettingsPreferences.boolean(app, "home_pin_favorites", false)
+        homePinDaily = MeloXSettingsPreferences.boolean(app, "home_pin_daily", false)
+        homeFavoriteCoverPath = MeloXSettingsPreferences.string(app, "home_favorite_cover", "")
         homePlaylistsEnabled = MeloXSettingsPreferences.boolean(app, "home_playlists", true)
         homeNewSongsEnabled = MeloXSettingsPreferences.boolean(app, "home_new_songs", true)
         homeSectionOrder = MeloXSettingsPreferences.string(app, "home_section_order", "QuickActions,Playlists,NewSongs")
@@ -953,6 +962,8 @@ object MeloXSettingsPreferences {
             "autosync_word_lyrics_enabled" -> MeloXSettingsRuntime.autoSyncWordLyricsEnabled = value
             "tab_home" -> MeloXSettingsRuntime.homeTabEnabled = value
             "home_quick_actions" -> MeloXSettingsRuntime.homeQuickActionsEnabled = value
+            "home_pin_favorites" -> MeloXSettingsRuntime.homePinFavorites = value
+            "home_pin_daily" -> MeloXSettingsRuntime.homePinDaily = value
             "home_playlists" -> MeloXSettingsRuntime.homePlaylistsEnabled = value
             "home_new_songs" -> MeloXSettingsRuntime.homeNewSongsEnabled = value
             "tab_explore" -> MeloXSettingsRuntime.exploreTabEnabled = value
@@ -1078,6 +1089,7 @@ object MeloXSettingsPreferences {
             "home_section_order" -> MeloXSettingsRuntime.homeSectionOrder = value.split(',')
                 .filter { it in setOf("QuickActions", "Playlists", "NewSongs") }.distinct()
                 .let { order -> (order + listOf("QuickActions", "Playlists", "NewSongs")).distinct() }
+            "home_favorite_cover" -> MeloXSettingsRuntime.homeFavoriteCoverPath = value
             "general_default_tab" -> MeloXSettingsRuntime.defaultTab = value
             "system_font_scope" -> MeloXSettingsRuntime.systemFontScope = value
             "general_swipe_full_action" -> MeloXSettingsRuntime.swipeFullAction = runCatching {

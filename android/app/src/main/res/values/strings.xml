@@ -1154,6 +1154,12 @@
     <string name="settings_tabs_order">Tab bar order</string>
     <string name="settings_tabs_settings">Settings</string>
     <string name="settings_tabs_home_sections">Home sections</string>
+    <string name="settings_home_pin_favorites">Pin Favorites in For You</string>
+    <string name="settings_home_pin_daily">Pin personal Daily Picks</string>
+    <string name="settings_home_favorite_cover">Favorites cover</string>
+    <string name="settings_home_cover_first_song">Use the first song’s artwork</string>
+    <string name="settings_home_cover_custom">Custom image</string>
+    <string name="home_pinned_favorites">Favorites</string>
     <string name="settings_tabs_shortcuts">Shortcuts</string>
     <string name="settings_tabs_playlists">Recommended playlists</string>
     <string name="settings_tabs_new_songs">Recommended new songs</string>

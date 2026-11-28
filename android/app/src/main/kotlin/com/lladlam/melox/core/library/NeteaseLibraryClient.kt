@@ -138,6 +138,17 @@ class NeteaseLibraryClient(
     suspend fun playlistDetail(playlistId: Long): NeteasePlaylistDetail =
         withContext(Dispatchers.IO) { playlistDetailSuspending(playlistId) }
 
+    suspend fun likedPlaylistPreview(userId: Long): NeteasePlaylistDetail? = withContext(Dispatchers.IO) {
+        ensureLoggedIn()
+        val liked = userPlaylistsBlocking(userId, limit = 50).firstOrNull { it.specialType == 5 }
+            ?: return@withContext null
+        val base = fetchPlaylistBase(liked.id, embeddedTrackLimit = 1)
+        val firstId = base.desiredIds.firstOrNull()
+        val first = firstId?.let { base.byId[it] ?: songDetailsPaged(listOf(it)).firstOrNull() }
+            ?: base.byId.values.firstOrNull()
+        NeteasePlaylistDetail(base.summary, listOfNotNull(first))
+    }
+
     /** Summary plus the tracks already embedded in playlist/detail; no extra requests. */
     fun playlistDetailFastBlocking(playlistId: Long): NeteasePlaylistDetail =
         assemblePlaylistDetail(fetchPlaylistBase(playlistId), emptyList())
@@ -515,13 +526,13 @@ class NeteaseLibraryClient(
         val byId: Map<Long, SearchSong>,
     )
 
-    private fun fetchPlaylistBase(playlistId: Long): PlaylistDetailBase {
+    private fun fetchPlaylistBase(playlistId: Long, embeddedTrackLimit: Int = 1000): PlaylistDetailBase {
         val authenticated = NeteaseSessionStore.containsMusicU(cookieProvider())
         val response = eapi(
             uri = "/api/v6/playlist/detail",
             data = JSONObject()
                 .put("id", playlistId)
-                .put("n", 1000)
+                .put("n", embeddedTrackLimit)
                 .put("s", 8),
             authenticated = authenticated,
         )

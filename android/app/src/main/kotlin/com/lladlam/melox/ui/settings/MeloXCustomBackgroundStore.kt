@@ -13,19 +13,22 @@ import java.io.File
  * image is copied into `filesDir` and the picker's URI is never persisted.
  */
 internal object MeloXCustomBackgroundStore {
-    private const val DirectoryName = "player-backgrounds"
+    enum class Slot(val directoryName: String) {
+        PlayerBackground("player-backgrounds"),
+        HomeFavoriteCover("home-favorite-covers"),
+    }
     private const val MaxImportBytes = 48L * 1024 * 1024
 
-    private fun directory(context: Context): File =
-        File(context.filesDir, DirectoryName).apply { mkdirs() }
+    private fun directory(context: Context, slot: Slot): File =
+        File(context.filesDir, slot.directoryName).apply { mkdirs() }
 
     /**
      * Copies [uri] into the app sandbox and returns the new absolute path, or
      * null when the image cannot be opened, exceeds [MaxImportBytes] or is not
      * decodable. On success every older file in the sandbox is pruned.
      */
-    fun import(context: Context, uri: Uri): String? {
-        val dir = directory(context)
+    fun import(context: Context, uri: Uri, slot: Slot = Slot.PlayerBackground): String? {
+        val dir = directory(context, slot)
         val target = File(dir, "custom-${System.currentTimeMillis()}.img")
         val copied = runCatching {
             val input = context.contentResolver.openInputStream(uri)
@@ -50,7 +53,7 @@ internal object MeloXCustomBackgroundStore {
         }
         // The new file is the only one that may survive: this removes the
         // previous image plus any orphan left by an interrupted import.
-        prune(context, target.absolutePath)
+        prune(context, target.absolutePath, slot)
         return target.absolutePath
     }
 
@@ -59,9 +62,9 @@ internal object MeloXCustomBackgroundStore {
      * Preferences are writable by the app itself, so this is defence in depth
      * against a stale/corrupt value pointing at an unrelated file.
      */
-    fun delete(context: Context, path: String?) {
+    fun delete(context: Context, path: String?, slot: Slot = Slot.PlayerBackground) {
         if (path.isNullOrBlank()) return
-        val directory = directory(context)
+        val directory = directory(context, slot)
         val target = File(path)
         val parent = runCatching { target.canonicalFile.parentFile }.getOrNull() ?: return
         if (!parent.canonicalPath.equals(directory.canonicalPath)) return
@@ -69,8 +72,8 @@ internal object MeloXCustomBackgroundStore {
     }
 
     /** Removes every background file except [keepPath]. */
-    fun prune(context: Context, keepPath: String?) {
-        val directory = directory(context)
+    fun prune(context: Context, keepPath: String?, slot: Slot = Slot.PlayerBackground) {
+        val directory = directory(context, slot)
         if (!directory.isDirectory) return
         val keep = keepPath?.takeIf { it.isNotBlank() }
             ?.let { runCatching { File(it).canonicalPath }.getOrNull() }

@@ -1120,6 +1120,12 @@
     <string name="settings_tabs_order">标签栏顺序</string>
     <string name="settings_tabs_settings">设置</string>
     <string name="settings_tabs_home_sections">首页区块</string>
+    <string name="settings_home_pin_favorites">在「为你推荐」置顶我喜欢</string>
+    <string name="settings_home_pin_daily">在「每日推荐」置顶当天歌曲</string>
+    <string name="settings_home_favorite_cover">我喜欢的封面</string>
+    <string name="settings_home_cover_first_song">使用第一首歌的封面</string>
+    <string name="settings_home_cover_custom">自定义图片</string>
+    <string name="home_pinned_favorites">我喜欢</string>
     <string name="settings_tabs_shortcuts">快捷入口</string>
     <string name="settings_tabs_playlists">推荐歌单</string>
     <string name="settings_tabs_new_songs">推荐新歌</string>

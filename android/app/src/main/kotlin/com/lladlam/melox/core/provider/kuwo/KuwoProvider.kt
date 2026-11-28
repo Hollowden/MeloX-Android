@@ -8,6 +8,7 @@ import com.lladlam.melox.core.music.model.MusicPage
 import com.lladlam.melox.core.music.model.MusicAccountSummary
 import com.lladlam.melox.core.music.model.MusicPlaylistDetail
 import com.lladlam.melox.core.music.model.MusicPlaylistSummary
+import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.PlaybackResolution
@@ -16,6 +17,7 @@ import com.lladlam.melox.core.music.provider.MusicCapability
 import com.lladlam.melox.core.music.provider.MusicProvider
 import com.lladlam.melox.core.music.provider.PlaybackCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
+import com.lladlam.melox.core.music.provider.PersonalDailyPlaylistCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
 import com.lladlam.melox.core.music.provider.UserLibraryCapability
 import okhttp3.OkHttpClient
@@ -29,6 +31,7 @@ class KuwoProvider(
     PlaybackCapability,
     LyricsCapability,
     UserLibraryCapability,
+    PersonalDailyPlaylistCapability,
     PlaylistCapability {
     override val source: MusicSource = MusicSource.Kuwo
     override val displayName: String = source.displayName
@@ -38,6 +41,7 @@ class KuwoProvider(
         MusicCapability.Lyrics,
         MusicCapability.Library,
         MusicCapability.Playlists,
+        MusicCapability.DailyRecommendations,
     )
 
     private val api = KuwoApiClient(httpClient, MediaStreamDurationProbe(context, httpClient)::durationMs)
@@ -64,9 +68,25 @@ class KuwoProvider(
     override suspend fun userPlaylists(page: Int, pageSize: Int): MusicPage<MusicPlaylistSummary> =
         playlists.userPlaylists(page, pageSize)
 
+    override suspend fun personalDailyPlaylist(): MusicPlaylistSummary? =
+        sessionProvider().takeIf(KuwoSession::isLoggedIn)?.let {
+            MusicPlaylistSummary(
+                id = MusicResourceId(source, "daily:${com.lladlam.melox.core.dailyhistory.MeloXDailyClock.todayKey()}"),
+                title = "每日推荐",
+                creatorName = displayName,
+                isEditable = false,
+            )
+        }
+
     override suspend fun playlistDetail(
         playlist: MusicPlaylistSummary,
         page: Int,
         pageSize: Int,
-    ): MusicPlaylistDetail = playlists.detail(playlist, page, pageSize)
+    ): MusicPlaylistDetail = if (playlist.id.source == source && playlist.id.value.startsWith("daily:")) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            playlists.dailyPlaylistDetail(playlist)
+        }
+    } else {
+        playlists.detail(playlist, page, pageSize)
+    }
 }

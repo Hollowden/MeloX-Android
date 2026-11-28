@@ -60,6 +60,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -151,6 +152,7 @@ internal fun SonifyHomePage(
                             title = section.title,
                             subtitle = section.subtitle,
                             musicList = section.tracks,
+                            pinned = section.pinned,
                             onPlay = section.onPlay,
                         )
                     }
@@ -217,7 +219,8 @@ private fun SonifyHomeSectionHeader(title: String) {
 @Composable
 private fun SonifyCollectionRail(items: List<SonifyHomeCollection>) {
     if (items.isEmpty()) return
-    val pagerState = rememberPagerState(pageCount = { items.size })
+    val pinnedKey = items.first().takeIf { it.placeholderIcon != null }?.key
+    val pagerState = key(pinnedKey) { rememberPagerState(pageCount = { items.size }) }
     HorizontalPager(
         state = pagerState,
         flingBehavior = PagerDefaults.flingBehavior(
@@ -241,15 +244,17 @@ private fun SonifyCollectionCard(item: SonifyHomeCollection) {
             .width(150.dp)
             .clickable(onClick = item.onClick),
     ) {
-        AsyncImage(
-            model = item.artworkUrl,
-            contentDescription = item.title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1f)
-                .clip(RoundedCornerShape(7.dp)),
-        )
+        val artworkModifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(7.dp))
+        if (item.artworkUrl == null && item.placeholderIcon != null) {
+            SonifyHomeArtworkPlaceholder(item.placeholderIcon, artworkModifier)
+        } else {
+            AsyncImage(
+                model = item.artworkUrl,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = artworkModifier,
+            )
+        }
         Spacer(Modifier.height(5.dp))
         Text(
             text = item.title,
@@ -310,10 +315,14 @@ private fun SonifyRecommendCard(
     title: String,
     subtitle: String,
     musicList: List<MusicTrack>,
+    pinned: SonifyHomeCollection?,
     onPlay: (MusicTrack, List<MusicTrack>) -> Unit,
 ) {
-    if (musicList.isEmpty()) return
-    val pagerState = rememberPagerState(pageCount = { musicList.size })
+    if (musicList.isEmpty() && pinned == null) return
+    val trackOffset = if (pinned == null) 0 else 1
+    val pagerState = key(pinned?.key) {
+        rememberPagerState(pageCount = { musicList.size + trackOffset })
+    }
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
         Text(
@@ -327,15 +336,31 @@ private fun SonifyRecommendCard(
             state = pagerState,
             pageSize = PageSize.Fixed(278.dp),
             contentPadding = PaddingValues(start = 20.dp, end = 136.dp),
-            key = { musicList[it].id.value },
+            key = { page ->
+                pinned?.takeIf { page == 0 }?.key
+                    ?: musicList[page - trackOffset].id.let { "song:${it.sourceId.value}:${it.value}" }
+            },
             beyondViewportPageCount = 1,
         ) { page ->
-            val music = musicList[page]
-            SonifyRecommendCardItem(
-                subTitle = subtitle,
-                music = music,
-                onClick = { scope.launch { onPlay(music, musicList) } },
-            )
+            if (pinned != null && page == 0) {
+                SonifyRecommendCardItem(
+                    subTitle = subtitle,
+                    title = pinned.title,
+                    artworkUrl = pinned.artworkUrl,
+                    placeholderIcon = pinned.placeholderIcon,
+                    onClick = pinned.onClick,
+                )
+            } else {
+                val music = musicList[page - trackOffset]
+                SonifyRecommendCardItem(
+                    subTitle = subtitle,
+                    title = music.title,
+                    artworkUrl = music.artworkUrl,
+                    artist = music.artistText,
+                    album = music.album?.name.orEmpty(),
+                    onClick = { scope.launch { onPlay(music, musicList) } },
+                )
+            }
         }
     }
 }
@@ -343,15 +368,19 @@ private fun SonifyRecommendCard(
 @Composable
 private fun SonifyRecommendCardItem(
     subTitle: String,
-    music: MusicTrack,
+    title: String,
+    artworkUrl: String?,
+    artist: String? = null,
+    album: String? = null,
+    placeholderIcon: MeloXSymbol? = null,
     onClick: () -> Unit,
 ) {
     Column(Modifier.width(268.dp)) {
         val context = LocalContext.current
-        var maskBitmap by remember(music.artworkUrl) { mutableStateOf<Bitmap?>(null) }
+        var maskBitmap by remember(artworkUrl) { mutableStateOf<Bitmap?>(null) }
 
-        LaunchedEffect(music.artworkUrl) {
-            val artwork = music.artworkUrl ?: return@LaunchedEffect
+        LaunchedEffect(artworkUrl) {
+            val artwork = artworkUrl ?: return@LaunchedEffect
             maskBitmap = withContext(Dispatchers.IO) {
                 recommendMaskCache[artwork] ?: runCatching {
                     delay(200)
@@ -408,18 +437,23 @@ private fun SonifyRecommendCardItem(
                 .clickable(onClick = onClick),
         ) {
             val imgContext = LocalContext.current
-            AsyncImage(
-                model = remember(music.artworkUrl) {
-                    ImageRequest.Builder(imgContext)
-                        .data(music.artworkUrl)
-                        .size(540)
-                        .crossfade(true)
-                        .build()
-                },
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxWidth().height(268.dp),
-            )
+            val artworkModifier = Modifier.fillMaxWidth().height(268.dp)
+            if (artworkUrl == null && placeholderIcon != null) {
+                SonifyHomeArtworkPlaceholder(placeholderIcon, artworkModifier)
+            } else {
+                AsyncImage(
+                    model = remember(artworkUrl) {
+                        ImageRequest.Builder(imgContext)
+                            .data(artworkUrl)
+                            .size(540)
+                            .crossfade(true)
+                            .build()
+                    },
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = artworkModifier,
+                )
+            }
 
             Surface(
                 modifier = Modifier.fillMaxSize(),
@@ -448,15 +482,15 @@ private fun SonifyRecommendCardItem(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = music.title,
+                        text = title,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp,
                         lineHeight = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = music.artistText,
+                    if (artist != null) Text(
+                        text = artist,
                         fontSize = 13.sp,
                         lineHeight = 13.sp,
                         modifier = Modifier.alpha(0.6f).padding(top = 2.dp),
@@ -464,8 +498,8 @@ private fun SonifyRecommendCardItem(
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = FontWeight.Medium,
                     )
-                    Text(
-                        text = music.album?.name.orEmpty(),
+                    if (album != null) Text(
+                        text = album,
                         fontSize = 13.sp,
                         lineHeight = 13.sp,
                         modifier = Modifier.alpha(0.6f).padding(top = 2.dp),
@@ -474,6 +508,15 @@ private fun SonifyRecommendCardItem(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SonifyHomeArtworkPlaceholder(symbol: MeloXSymbol, modifier: Modifier) {
+    Surface(modifier, color = MaterialTheme.colorScheme.secondaryContainer) {
+        Box(contentAlignment = Alignment.Center) {
+            MeloXSymbolIcon(symbol, Modifier.size(42.dp), MaterialTheme.colorScheme.onSecondaryContainer, iconSize = 36.sp)
         }
     }
 }

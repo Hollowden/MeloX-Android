@@ -251,6 +251,7 @@ private fun MeloXPopupGlassMenu(
     opensAbove: Boolean,
     collapsedSize: IntSize,
     itemCount: Int,
+    surfaceTintAlpha: Float = 1f,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -318,7 +319,7 @@ private fun MeloXPopupGlassMenu(
                         highlight = { Highlight.Default.copy(alpha = visualProgress * (.46f + .18f * pulse)) },
                         shadow = { Shadow(radius = 15.dp, alpha = .10f) },
                         innerShadow = { InnerShadow(radius = 8.dp, alpha = .10f * visualProgress) },
-                        onDrawSurface = { drawRect(surface) },
+                        onDrawSurface = { drawRect(surface, alpha = surfaceTintAlpha) },
                     ) else Modifier.meloXContentSurface(shape, surface)
                 )
                 .then(if (interactive) highlight.modifier else Modifier)
@@ -398,6 +399,7 @@ fun MeloXGlassSelectionPopup(
     anchorBounds: IntRect,
     items: List<MeloXGlassSelectionItem>,
     onDismiss: () -> Unit,
+    surfaceTintAlpha: Float = 1f,
 ) {
     var popupAlive by remember { mutableStateOf(false) }
     var opensAbove by remember { mutableStateOf(false) }
@@ -449,6 +451,7 @@ fun MeloXGlassSelectionPopup(
                 opensAbove = opensAbove,
                 collapsedSize = IntSize(anchorBounds.width, anchorBounds.height),
                 itemCount = items.size,
+                surfaceTintAlpha = surfaceTintAlpha,
             ) {
                 items.forEach { item ->
                     MeloXPopupMenuItem(

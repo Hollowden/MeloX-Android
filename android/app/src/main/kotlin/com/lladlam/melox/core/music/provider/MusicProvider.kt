@@ -190,6 +190,11 @@ interface HomeFeedCapability {
     ): MusicHomeFeed
 }
 
+/** The current account's daily songs, when the provider represents them as a playlist. */
+interface PersonalDailyPlaylistCapability {
+    suspend fun personalDailyPlaylist(): MusicPlaylistSummary?
+}
+
 /** Logged-in account/library data. Credentials remain private to each provider. */
 interface UserLibraryCapability {
     suspend fun accountSummary(): MusicAccountSummary?

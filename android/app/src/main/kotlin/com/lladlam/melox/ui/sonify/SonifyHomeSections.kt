@@ -10,12 +10,14 @@ package com.lladlam.melox.ui.sonify
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.recommendation.MeloXHomeRecommendationPool
+import com.lladlam.melox.ui.glass.MeloXSymbol
 
 internal sealed interface SonifyHomeSection {
     data class Recommend(
         val title: String,
         val subtitle: String,
         val tracks: List<MusicTrack>,
+        val pinned: SonifyHomeCollection?,
         val onPlay: (MusicTrack, List<MusicTrack>) -> Unit,
     ) : SonifyHomeSection
 
@@ -42,6 +44,7 @@ internal data class SonifyHomeCollection(
     val subtitle: String,
     val artworkUrl: String?,
     val onClick: () -> Unit,
+    val placeholderIcon: MeloXSymbol? = null,
 )
 
 internal data class SonifyHomePodcast(

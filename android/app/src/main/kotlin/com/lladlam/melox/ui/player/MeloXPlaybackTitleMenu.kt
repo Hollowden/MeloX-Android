@@ -192,6 +192,7 @@ internal fun MeloXPlaybackTitleMenu(
             MeloXGlassSelectionPopup(
                 expanded = expanded,
                 anchorBounds = anchorBounds,
+                surfaceTintAlpha = .68f,
                 items = buildList {
                     add(
                         MeloXGlassSelectionItem(
