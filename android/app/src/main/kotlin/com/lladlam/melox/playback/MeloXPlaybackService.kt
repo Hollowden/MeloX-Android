@@ -166,6 +166,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var lanTogetherSharesDevice = false
     private var lanTogetherLastSeekAtMs = 0L
     @Volatile private var screenInteractive = true
+    @Volatile private var isSleepingForOffload = false
     private var audioOffloadAllowed: Boolean? = null
     /** 当前因断流/卡死恢复而临时绕过硬件直通（AudioOffload）的曲目 mediaId，切歌即重置。 */
     private var offloadBypassedMediaId: String? = null
@@ -180,6 +181,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var lastObservedPlayingPosMs = C.TIME_UNSET
     private var lastObservedPlayingAdvanceAtMs = 0L
     private var stallWatchdogScheduled = false
+    private var sleepTimerScheduledEndMs = 0L
+    private val sleepTimerRunnable = Runnable {
+        sleepTimerScheduledEndMs = 0L
+        player?.let(::enforceSleepTimer)
+    }
     private val stallWatchdog = object : Runnable {
         override fun run() {
             stallWatchdogScheduled = false
@@ -196,7 +202,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     if (elapsed >= timeout) {
                         Log.w(TAG, "Playback stalled in STATE_BUFFERING for ${elapsed}ms, attempting seamless recovery")
                         bufferingStartedAtRealtimeMs = 0L
-                        attemptPlaybackRecovery(active, reason = "buffering_timeout", forceDisableOffload = midTrack)
+                        // 网络缓冲超时首次恢复先保留硬件 Offload，仅在第 2 次重试仍失败时才绕过 Offload
+                        attemptPlaybackRecovery(active, reason = "buffering_timeout", forceDisableOffload = false)
                     }
                     scheduleStallWatchdog()
                 }
@@ -205,7 +212,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     if (active.isPlaying) {
                         val pos = active.currentPosition
                         val mediaId = item.mediaId
-                        if (mediaId != lastObservedPlayingMediaId || pos != lastObservedPlayingPosMs) {
+                        if (isSleepingForOffload) {
+                            // 硬件 Offload 深度休眠期间时钟由 DSP 接管，不误判为播放卡死
+                            lastObservedPlayingMediaId = mediaId
+                            lastObservedPlayingPosMs = pos
+                            lastObservedPlayingAdvanceAtMs = now
+                        } else if (mediaId != lastObservedPlayingMediaId || pos != lastObservedPlayingPosMs) {
                             lastObservedPlayingMediaId = mediaId
                             lastObservedPlayingPosMs = pos
                             lastObservedPlayingAdvanceAtMs = now
@@ -247,17 +259,36 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
                     superLyricPublisher?.pauseForScreenOff()
-                    // 息屏且正常播放中时立刻停掉定时看门狗，不打断 AudioOffload 深度休眠。
+                    // 息屏瞬间存一次当前进度，随后暂停所有后台高频轮询，彻底释放 CPU 让 AudioOffload 深度休眠
+                    player?.let(::persistQueuePositionIfEnabled)
                     if (player?.playbackState == Player.STATE_READY) {
                         cancelStallWatchdog()
+                    }
+                    handler.removeCallbacks(queuePersistRunnable)
+                    if (!isLanSessionActive()) {
+                        handler.removeCallbacks(lanStateRunnable)
+                    }
+                    if (mixStartedAt == 0L) {
+                        handler.removeCallbacks(modeMonitor)
+                        scheduleSleepTimerIfNeeded()
                     }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     val wasOff = !screenInteractive
                     screenInteractive = true
                     if (wasOff) {
+                        handler.removeCallbacks(sleepTimerRunnable)
+                        sleepTimerScheduledEndMs = 0L
                         handler.removeCallbacks(modeMonitor)
                         handler.post(modeMonitor)
+                        handler.removeCallbacks(queuePersistRunnable)
+                        handler.postDelayed(queuePersistRunnable, QUEUE_PERSIST_INTERVAL_MS)
+                        if (isLanSessionActive()) {
+                            handler.removeCallbacks(lanStateRunnable)
+                            handler.post(lanStateRunnable)
+                        } else {
+                            player?.let { lanPlayback = buildLanPlayback(it) }
+                        }
                         superLyricPublisher?.syncPlayback()
                         if (player?.playWhenReady == true) {
                             lastObservedPlayingPosMs = C.TIME_UNSET
@@ -269,32 +300,60 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
         }
     }
+
+    private fun isLanSessionActive(): Boolean =
+        MeloXLanRuntime.isCasting() ||
+            MeloXLanRuntime.isHostingTogether() ||
+            MeloXLanRuntime.isGuestTogether() ||
+            com.lladlam.melox.dlna.DlnaSession.active
+
+    private fun scheduleSleepTimerIfNeeded() {
+        val end = MeloXSettingsPreferences.long(this, SLEEP_TIMER_END_KEY, 0L)
+        if (end <= 0L) {
+            handler.removeCallbacks(sleepTimerRunnable)
+            sleepTimerScheduledEndMs = 0L
+            return
+        }
+        val remainingMs = (end - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (sleepTimerScheduledEndMs == end) return
+        handler.removeCallbacks(sleepTimerRunnable)
+        sleepTimerScheduledEndMs = end
+        handler.postDelayed(sleepTimerRunnable, remainingMs)
+    }
+
     private val lanStateRunnable = object : Runnable {
         override fun run() {
-            val lanActive = MeloXLanRuntime.isCasting() ||
-                MeloXLanRuntime.isHostingTogether() ||
-                MeloXLanRuntime.isGuestTogether() ||
-                com.lladlam.melox.dlna.DlnaSession.active
-            if (lanActive || screenInteractive) {
+            val lanActive = isLanSessionActive()
+            if (lanActive) {
                 player?.let {
                     lanPlayback = buildLanPlayback(it)
                 }
-                if (lanActive) {
-                    MeloXLanRuntime.onPlaybackUpdated()
-                }
+                MeloXLanRuntime.onPlaybackUpdated()
+                handler.postDelayed(this, 100L)
+            } else if (screenInteractive) {
+                player?.let { lanPlayback = buildLanPlayback(it) }
+                // 非投屏状态下改为低频刷新，避免亮屏每秒多次构造快照对象
+                handler.postDelayed(this, 2_000L)
             }
-            val nextDelayMs = when {
-                lanActive -> 100L
-                screenInteractive -> 500L
-                else -> IDLE_MONITOR_INTERVAL_MS
-            }
-            handler.postDelayed(this, nextDelayMs)
+            // 息屏且非投屏时自动停止调度，由亮屏事件或投屏启动重新唤醒
         }
     }
+
+    private val isOplusDevice: Boolean by lazy {
+        val m = Build.MANUFACTURER.orEmpty()
+        listOf("OPPO", "OnePlus", "realme", "OPlus").any { m.equals(it, ignoreCase = true) }
+    }
+    private val isXiaomiDevice: Boolean by lazy {
+        val m = Build.MANUFACTURER.orEmpty()
+        listOf("Xiaomi", "Redmi", "POCO", "BlackShark").any { m.equals(it, ignoreCase = true) }
+    }
+    private val isVivoDevice: Boolean by lazy { VivoAtomicIslandBridge.isSupported() }
 
     private var colorOsLyricsPublisher: ColorOsLyricsPublisher? = null
     private var superLyricPublisher: SuperLyricPublisher? = null
     private var systemLyricHasTranslation = false
+    private var systemLyricsExternalSongKey: String? = null
+    private var systemLyricsLastNotificationKey: String? = null
     private var systemLyricsSessionGeneration = 0L
     private var updatingSystemLyricsMetadata = false
     private var mixAnalysisJob: Job? = null
@@ -433,7 +492,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             // 时 `onPlaybackStateChanged` 可能根本不触发，这里兜住。
             if (isPlaying) {
                 player?.let(::markSongActuallyPlayed)
-                scheduleStallWatchdog()
+                if (screenInteractive) scheduleStallWatchdog()
             } else {
                 recoveryProgressStartMs = C.TIME_UNSET
                 if (player?.playWhenReady != true) cancelStallWatchdog()
@@ -443,7 +502,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             playbackPositionRevision++
             if (playWhenReady) {
-                scheduleStallWatchdog()
+                if (screenInteractive || player?.playbackState == Player.STATE_BUFFERING) scheduleStallWatchdog()
             } else {
                 cancelStallWatchdog()
             }
@@ -472,7 +531,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
             if (playbackState == Player.STATE_READY && active.isPlaying) {
                 markSongActuallyPlayed(active)
-                scheduleStallWatchdog()
+                if (screenInteractive) scheduleStallWatchdog()
             }
             if (playbackState == Player.STATE_ENDED) {
                 if (lanBarrier) {
@@ -767,8 +826,16 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 }
             }
             val nextTickMs = when {
-                mixStartedAt > 0L -> ACTIVE_MONITOR_INTERVAL_MS
-                !screenInteractive -> IDLE_MONITOR_INTERVAL_MS
+                mixStartedAt > 0L -> AUTOMIX_MONITOR_INTERVAL_MS
+                !screenInteractive -> {
+                    if (MeloXPlaybackModePreferences.autoMix(this@MeloXPlaybackService)) {
+                        IDLE_MONITOR_INTERVAL_MS
+                    } else {
+                        // 息屏且未启用 AutoMix 时彻底停止周期轮询，仅靠事件回调与单次睡眠定时器唤醒，让 AudioOffload 深度休眠
+                        scheduleSleepTimerIfNeeded()
+                        return
+                    }
+                }
                 active?.isPlaying == true -> ACTIVE_MONITOR_INTERVAL_MS
                 active?.currentMediaItem != null -> PAUSED_MONITOR_INTERVAL_MS
                 else -> IDLE_MONITOR_INTERVAL_MS
@@ -963,9 +1030,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             .build()
         publishSystemFavoriteCustomActions()
         refreshNotificationButtons()
-        mediaSession?.let { session ->
-            runCatching { colorOsLyricsPublisher = ColorOsLyricsPublisher(this, session) }
-                .onFailure { Log.w(TAG, "ColorOS lyrics publisher unavailable", it) }
+        if (isOplusDevice) {
+            mediaSession?.let { session ->
+                runCatching { colorOsLyricsPublisher = ColorOsLyricsPublisher(this, session) }
+                    .onFailure { Log.w(TAG, "ColorOS lyrics publisher unavailable", it) }
+            }
         }
         runCatching { superLyricPublisher = SuperLyricPublisher(active, serviceScope) }
             .onFailure { Log.w(TAG, "SuperLyricApi publisher unavailable", it) }
@@ -988,6 +1057,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         MeloXCastAudioTap.setStateChangeListener {
             handler.post {
                 player?.let(::syncAudioOffloadPolicy)
+                if (isLanSessionActive()) {
+                    handler.removeCallbacks(lanStateRunnable)
+                    handler.post(lanStateRunnable)
+                }
             }
         }
         lanPlayback = buildLanPlayback(active)
@@ -1169,6 +1242,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     private fun scheduleBackgroundAnalysis(item: MediaItem) {
+        // 仅在真正启用 AutoMix 或智能队列时才进行后台音频解码分析，避免日常听歌每首后台软解耗电与重复下载
+        if (!MeloXPlaybackModePreferences.autoMix(this) && !MeloXPlaybackModePreferences.smartQueue(this)) return
         if (!MeloXAudioAnalysisPreferences.persistentEnabled(this)) return
         backgroundAnalysisScheduledId = item.mediaId
         Log.i(TAG, "Background audio analysis scheduled: ${item.mediaId}")
@@ -1470,6 +1545,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     addAudioOffloadListener(
                         object : ExoPlayer.AudioOffloadListener {
                             override fun onSleepingForOffloadChanged(isSleepingForOffload: Boolean) {
+                                this@MeloXPlaybackService.isSleepingForOffload = isSleepingForOffload
                                 Log.i(TAG, "Audio offload sleeping=$isSleepingForOffload")
                             }
                         },
@@ -2278,7 +2354,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             return
         }
         mediaId ?: return
-        if (!metadataEnabled && !effectiveNotification && !VivoAtomicIslandBridge.isSupported()) {
+        if (!metadataEnabled && !effectiveNotification && !isVivoDevice) {
             restoreSystemLyricsMetadata(active)
             superLyricPublisher?.stop()
             colorOsLyricsPublisher?.setLyrics(null, null)
@@ -2293,36 +2369,39 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         val now = SystemClock.elapsedRealtime()
         val lineChanged = index != systemLyricsLastIndex
         val playbackChanged = active.isPlaying != systemLyricsLastPlaying
-        val periodicRefresh = now - systemLyricsLastDispatchRealtimeMs >= 1_000L
-        if (!lineChanged && !playbackChanged && !periodicRefresh) return
+        val externalSongKey = "$mediaId|${System.identityHashCode(document)}|${MeloXSettingsRuntime.showLyricTranslation}|${MeloXSettingsRuntime.showLyricRomanization}"
+        val externalSongChanged = metadataEnabled && externalSongKey != systemLyricsExternalSongKey
+        if (!lineChanged && !playbackChanged && !externalSongChanged) return
         systemLyricsLastIndex = index
         systemLyricsLastPlaying = active.isPlaying
         systemLyricsLastDispatchRealtimeMs = now
-        systemLyricHasTranslation = document.lines.any { !it.translation.isNullOrBlank() }
         var line = document.lines.getOrNull(index)?.text?.trim().orEmpty()
         val nextLine = document.lines.getOrNull(index + 1)?.text?.trim().orEmpty()
         val original = systemLyricsOriginalMetadata ?: currentItem.mediaMetadata.also {
             systemLyricsOriginalMetadata = it
         }
-        // External lyric consumers: ColorOS lockscreen lyrics (lyricInfo) and
-        // SuperLyricApi publishers reuse the same timeline as the native UI.
-        if (metadataEnabled) {
-            runCatching {
-                val payload = buildColorOsLyricPayload(
-                    document = document,
-                    songId = legacyNumericSystemId(mediaId),
-                    songName = original.title?.toString().orEmpty(),
-                    artistName = original.artist?.toString().orEmpty(),
-                    albumName = original.albumTitle?.toString(),
-                    packageName = packageName,
-                    sessionGeneration = systemLyricsSessionGeneration,
-                )
-                colorOsLyricsPublisher?.setLyrics(
-                    mediaId = mediaId,
-                    payload = payload,
-                    hasTranslation = systemLyricHasTranslation,
-                )
-            }.onFailure { Log.w(TAG, "Unable to publish ColorOS lyrics", it) }
+        // 仅在切歌/歌词文档刚加载/翻译与罗马音开关变化时按当前设备品牌同步对应歌词通道，绝不在非目标机型白做序列化与 IPC
+        if (externalSongChanged) {
+            systemLyricsExternalSongKey = externalSongKey
+            if (isOplusDevice && colorOsLyricsPublisher != null) {
+                systemLyricHasTranslation = document.lines.any { !it.translation.isNullOrBlank() }
+                runCatching {
+                    val payload = buildColorOsLyricPayload(
+                        document = document,
+                        songId = legacyNumericSystemId(mediaId),
+                        songName = original.title?.toString().orEmpty(),
+                        artistName = original.artist?.toString().orEmpty(),
+                        albumName = original.albumTitle?.toString(),
+                        packageName = packageName,
+                        sessionGeneration = systemLyricsSessionGeneration,
+                    )
+                    colorOsLyricsPublisher?.setLyrics(
+                        mediaId = mediaId,
+                        payload = payload,
+                        hasTranslation = systemLyricHasTranslation,
+                    )
+                }.onFailure { Log.w(TAG, "Unable to publish ColorOS lyrics", it) }
+            }
             runCatching {
                 superLyricPublisher?.setSong(
                     document = document,
@@ -2335,6 +2414,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 )
                 superLyricPublisher?.syncPlayback()
             }.onFailure { Log.w(TAG, "Unable to publish SuperLyric lyrics", it) }
+        } else if (metadataEnabled && playbackChanged) {
+            runCatching { superLyricPublisher?.syncPlayback() }
+                .onFailure { Log.w(TAG, "Unable to sync SuperLyric playback state", it) }
         }
         if (line.isBlank()) {
             line = renderNotificationTemplate(MeloXSettingsRuntime.lyricNotificationFallback, "", original)
@@ -2342,17 +2424,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
         if (line.isBlank()) return
         val titleMode = MeloXSettingsRuntime.systemLyricTitleMode
-        val isOplus = Build.MANUFACTURER.let { manufacturer ->
-            listOf("OPPO", "OnePlus", "realme", "OPlus").any { manufacturer.equals(it, ignoreCase = true) }
-        }
         // On OPlus devices the ColorOS lyricInfo channel is authoritative;
         // replacing title/artist on top of it makes the lockscreen double-render.
-        if (metadataEnabled && lineChanged && !isOplus) {
+        if (metadataEnabled && lineChanged && !isOplusDevice) {
             val originalExtras = Bundle(original.extras ?: Bundle()).apply {
                 putString(SYSTEM_ORIGINAL_TITLE_KEY, original.title?.toString().orEmpty())
                 putString(SYSTEM_ORIGINAL_ARTIST_KEY, original.artist?.toString().orEmpty())
             }
-            val titleMode = MeloXSettingsRuntime.systemLyricTitleMode
             val lyricMetadata = original.buildUpon().apply {
                 if (titleMode == MeloXSystemLyricTitleMode.LyricFirst) {
                     setTitle(line)
@@ -2375,7 +2453,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         val notificationAllowedByScene =
             (!MeloXSettingsRuntime.lyricNotificationBackgroundOnly || !MeloXAppVisibility.isForeground) &&
                 (!MeloXSettingsRuntime.lyricNotificationDismissWhenPaused || active.isPlaying)
-        if (effectiveNotification && notificationAllowedByScene) postLyricsNotification(line, nextLine, original) else {
+        if (effectiveNotification && notificationAllowedByScene) {
+            val notifKey = "$mediaId|$line|$nextLine|${active.isPlaying}"
+            if (notifKey != systemLyricsLastNotificationKey) {
+                systemLyricsLastNotificationKey = notifKey
+                postLyricsNotification(line, nextLine, original)
+            }
+        } else {
+            systemLyricsLastNotificationKey = null
             clearLyricsNotification()
         }
     }
@@ -2417,7 +2502,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun resetSystemLyrics(item: MediaItem?) {
         lyricsNotificationArtwork.clear()
-        VivoAtomicIslandBridge.clear(this)
+        if (isVivoDevice) VivoAtomicIslandBridge.clear(this)
         colorOsLyricsPublisher?.setLyrics(null, null)
         superLyricPublisher?.stop()
         systemLyricsSessionGeneration++
@@ -2427,6 +2512,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         systemLyricsDocument = null
         systemLyricsOriginalMetadata = item?.mediaMetadata
         systemLyricsLastIndex = Int.MIN_VALUE
+        systemLyricsExternalSongKey = null
+        systemLyricsLastNotificationKey = null
         systemLyricsLastDispatchRealtimeMs = 0L
     }
 
@@ -2522,17 +2609,19 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (duration > 0L) builder.setProgress(1_000, ((player?.currentPosition ?: 0L) * 1_000L / duration).toInt().coerceIn(0, 1_000), false)
         }
         val notification = builder.build()
-        VivoAtomicIslandBridge.publish(
-            context = this,
-            line = line,
-            songTitle = metadata.title?.toString().orEmpty(),
-            artist = metadata.artist?.toString().orEmpty(),
-            positionMs = player?.currentPosition ?: 0L,
-            durationMs = player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0L,
-            isPlaying = player?.isPlaying == true,
-            clickIntent = pendingIntent,
-        )
-        if (MeloXSettingsPreferences.boolean(this, "hyperos_super_island_enabled", false)) {
+        if (isVivoDevice) {
+            VivoAtomicIslandBridge.publish(
+                context = this,
+                line = line,
+                songTitle = metadata.title?.toString().orEmpty(),
+                artist = metadata.artist?.toString().orEmpty(),
+                positionMs = player?.currentPosition ?: 0L,
+                durationMs = player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0L,
+                isPlaying = player?.isPlaying == true,
+                clickIntent = pendingIntent,
+            )
+        }
+        if (isXiaomiDevice && MeloXSettingsPreferences.boolean(this, "hyperos_super_island_enabled", false)) {
             runCatching {
                 HyperOsFocusBridge.playbackPayload(
                     context = this,
@@ -2971,13 +3060,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         playbackHistoryReporter.close()
         handler.removeCallbacks(modeMonitor)
         handler.removeCallbacks(queuePersistRunnable)
+        handler.removeCallbacks(sleepTimerRunnable)
         recommendationJob?.cancel()
         playlistAnalysisJob?.cancel()
         backgroundAnalysisJob?.cancel()
         smartQueueJob?.cancel()
         prefetchJob?.cancel()
         systemLyricsJob?.cancel()
-        VivoAtomicIslandBridge.clear(this)
+        if (isVivoDevice) VivoAtomicIslandBridge.clear(this)
         getSystemService(NotificationManager::class.java).cancel(LYRICS_NOTIFICATION_ID)
         serviceScope.cancel()
         cancelPreparedMix(releaseStandby = true)
@@ -3020,12 +3110,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      * `onDestroy`/`onTaskRemoved` 走 `immediate=true` 的 `commit()` 保证退出前落盘。
      */
     private var lastQueuePersistElapsedMs = 0L
-    private val QUEUE_PERSIST_INTERVAL_MS = 10_000L
+    private val QUEUE_PERSIST_INTERVAL_MS = 60_000L
     private val queuePersistRunnable = object : Runnable {
         override fun run() {
+            if (!screenInteractive) return
             val active = player
             if (active != null && active.isPlaying && active.mediaItemCount > 0) {
-                requestQueuePersist(force = false)
+                persistQueuePositionIfEnabled(active)
             }
             handler.postDelayed(this, QUEUE_PERSIST_INTERVAL_MS)
         }
@@ -3403,8 +3494,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val AUTOPLAY_PRELOAD_MS = 60_000L
         const val AUTOPLAY_RETRY_MS = 15_000L
         const val PREFETCH_TRACK_COUNT = 3
-        const val PLAYBACK_MAINTENANCE_INTERVAL_MS = 1_000L
-        const val QUEUE_POSITION_PERSIST_INTERVAL_MS = 2_000L
+        const val PLAYBACK_MAINTENANCE_INTERVAL_MS = 2_000L
+        const val QUEUE_POSITION_PERSIST_INTERVAL_MS = 15_000L
+        const val AUTOMIX_MONITOR_INTERVAL_MS = 100L
         const val AUTOMIX_ENVELOPE_INTERVAL_MS = 20L
         const val AUTOMIX_FAILURE_COOLDOWN_MS = 30_000L
         const val SMART_QUEUE_ANALYSIS_CONCURRENCY = 2
@@ -3413,8 +3505,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val SMART_QUEUE_ANALYSIS_WINDOW = 6
         const val ANALYSIS_FALLBACK_GUARD_MS = 1_200L
         const val ANALYSIS_WINDOW_MS = 30_000L
-        const val ACTIVE_MONITOR_INTERVAL_MS = 100L
-        const val PAUSED_MONITOR_INTERVAL_MS = 500L
+        const val ACTIVE_MONITOR_INTERVAL_MS = 250L
+        const val PAUSED_MONITOR_INTERVAL_MS = 1_000L
         const val IDLE_MONITOR_INTERVAL_MS = 2_000L
         const val SETTINGS_SNAPSHOT_INTERVAL_MS = 1_000L
         const val SLEEP_TIMER_END_KEY = "playback_sleep_timer_end_epoch_ms"
@@ -3427,8 +3519,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val STALL_WATCHDOG_INTERVAL_MS = 2_000L
         const val STALL_BUFFERING_TIMEOUT_MS = 12_000L
         const val STALL_MID_TRACK_POSITION_MS = 5_000L
-        const val STALL_MID_TRACK_TIMEOUT_MS = 5_000L
-        const val STALL_FROZEN_PLAYING_TIMEOUT_MS = 6_000L
+        const val STALL_MID_TRACK_TIMEOUT_MS = 8_000L
+        const val STALL_FROZEN_PLAYING_TIMEOUT_MS = 12_000L
         const val STALL_RECOVERY_PROGRESS_MS = 8_000L
         const val MAX_STALL_RECOVERIES_PER_TRACK = 2
     }
