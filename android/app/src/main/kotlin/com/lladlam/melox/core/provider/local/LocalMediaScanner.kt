@@ -198,7 +198,7 @@ class LocalMediaScanner(
         if (extracted.isNotEmpty()) repository.updateArtwork(extracted.toMap())
     }
 
-    private fun readEmbeddedArtwork(uri: Uri, key: String): String? {
+    internal fun readEmbeddedArtwork(uri: Uri, key: String): String? {
         val retriever = MediaMetadataRetriever()
         return runCatching {
             retriever.setDataSource(context, uri)

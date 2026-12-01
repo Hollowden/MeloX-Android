@@ -223,7 +223,8 @@ enum class SettingsRoute(private val fallbackTitle: String, private val titleRes
     Privacy("隐私与本地算法", R.string.settings_route_privacy),
     Developer("开发者选项", R.string.settings_route_developer),
     Experimental("测试功能尝鲜", R.string.settings_route_experimental),
-    DailyHistory("历史日推", R.string.settings_route_daily_history);
+    DailyHistory("历史日推", R.string.settings_route_daily_history),
+    ListeningStats("听歌统计", R.string.listening_stats_title);
 
     val title: String
         @Composable get() = if (titleRes == 0) fallbackTitle else stringResource(titleRes)
@@ -258,6 +259,7 @@ private val SettingsSections = listOf(
         SettingsItem(SettingsRoute.RearDisplay, "下载实验性小米背屏控制应用", "▣", "小米 背屏 副屏 HyperOS Rear 下载"),
     )),
     SettingsSection("历史", listOf(
+        SettingsItem(SettingsRoute.ListeningStats, "聆听足迹、播放时段和排行榜", "♫", "听歌统计 播放历史 歌手 专辑 listening stats"),
         SettingsItem(SettingsRoute.DailyHistory, "自动归档每天查看的每日推荐，可按日期回看", "◷", "历史 日推 每日推荐 归档 日历 回看 记录 history daily archive calendar"),
     )),
     SettingsSection("关于", listOf(
@@ -530,6 +532,10 @@ internal fun SettingsDetailScreen(route: SettingsRoute, source: MusicSource, ses
     // 高度约束并造成同向嵌套滚动异常，故在此提前分派，其余路由完全不受影响。
     if (route == SettingsRoute.DailyHistory) {
         DailyHistoryRoute(title = route.title, onBack = onBack)
+        return
+    }
+    if (route == SettingsRoute.ListeningStats) {
+        MeloXListeningStatsScreen(onBack)
         return
     }
     MeloXPinnedListPage(

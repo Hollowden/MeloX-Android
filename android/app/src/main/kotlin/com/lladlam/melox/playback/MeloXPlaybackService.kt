@@ -135,6 +135,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     /** 连续跳过「无音源」曲目的次数，用来防止整队都无音源时无限打转。 */
     private var unavailableSkipStreak = 0
     private val listenedTimeTracker = MeloXListenedTimeTracker()
+    private val listeningRecorder by lazy { MeloXListeningRecorder(this) }
+    private var listeningRepeat = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val handler = Handler(Looper.getMainLooper())
     private var recommendationJob: Job? = null
@@ -258,6 +260,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
+                    listeningRecorder.checkpoint()
                     superLyricPublisher?.pauseForScreenOff()
                     // 息屏瞬间存一次当前进度，随后暂停所有后台高频轮询，彻底释放 CPU 让 AudioOffload 深度休眠
                     player?.let(::persistQueuePositionIfEnabled)
@@ -453,6 +456,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
+            if (this@MeloXPlaybackService.player === player && events.containsAny(
+                    Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_MEDIA_METADATA_CHANGED,
+                )) {
+                listeningRecorder.update(player, listeningRepeat && events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION))
+                listeningRepeat = false
+            }
             lanPlayback = buildLanPlayback(player)
             if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                 lanQueue = readLanQueue(player)
@@ -559,6 +569,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            listeningRepeat = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
             playbackPositionRevision++
             Log.d(TAG, "Current item changed: mediaId=${mediaItem?.mediaId} index=${player?.currentMediaItemIndex} reason=$reason")
             recommendationSeed = null
@@ -884,6 +895,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     override fun onCreate() {
         super.onCreate()
+        com.lladlam.melox.core.listening.MeloXListeningStats.prepare(this)
         MeloXPlaybackModePreferences.initialize(this)
         val httpFactory = OkHttpDataSource.Factory(com.lladlam.melox.core.network.MeloXHttpClient.thirdPartyAndMedia)
             .setDefaultRequestProperties(
@@ -2816,6 +2828,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         player = incoming
         incomingPlayer = old
         mixSessionOnIncoming = false
+        listeningRecorder.update(incoming)
         // The listener is attached after this deck already owns its session, so
         // an audio-session callback is not guaranteed during promotion.
         equalizerController.attach(incoming.audioSessionId)
@@ -3037,6 +3050,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     override fun onDestroy() {
+        listeningRecorder.checkpoint()
         MeloXCastAudioTap.setStateChangeListener(null)
         if (screenStateReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -3088,6 +3102,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        listeningRecorder.checkpoint()
         persistQueueIfEnabled(immediate = true)
         super.onTaskRemoved(rootIntent)
     }
@@ -3116,6 +3131,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (!screenInteractive) return
             val active = player
             if (active != null && active.isPlaying && active.mediaItemCount > 0) {
+                listeningRecorder.checkpoint()
                 persistQueuePositionIfEnabled(active)
             }
             handler.postDelayed(this, QUEUE_PERSIST_INTERVAL_MS)

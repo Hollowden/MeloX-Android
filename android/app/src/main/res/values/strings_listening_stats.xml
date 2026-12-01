@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="listening_stats_title">Listening stats</string>
+    <string name="listening_stats_songs">Songs</string>
+    <string name="listening_stats_albums">Albums</string>
+    <string name="listening_stats_artists">Artists</string>
+    <string name="listening_stats_duration">Listening time</string>
+    <string name="listening_stats_duration_hours">%1$d h %2$d min</string>
+    <string name="listening_stats_duration_minutes">%1$d min</string>
+    <string name="listening_stats_duration_under_minute">Under 1 min</string>
+    <string name="listening_stats_heatmap">Listening activity</string>
+    <string name="listening_stats_heatmap_description">%1$d days with listening activity in the last three months</string>
+    <string name="listening_stats_hours">Listening by hour</string>
+    <string name="listening_stats_peak">Most listening at %1$02d:00</string>
+    <string name="listening_stats_ranking">Listening rankings</string>
+    <string name="listening_stats_week">Last 7 days</string>
+    <string name="listening_stats_all">All time</string>
+    <string name="listening_stats_show_all">Show full ranking</string>
+    <string name="listening_stats_show_top">Show top 10</string>
+    <string name="listening_stats_empty">No listening data yet</string>
+    <string name="listening_stats_retry">Couldn’t load listening stats. Tap to retry.</string>
+    <string name="listening_stats_import_note">Available older plays are included in all-time counts. Listening time and activity are tracked from this update.</string>
+    <plurals name="listening_stats_plays"><item quantity="one">%d play</item><item quantity="other">%d plays</item></plurals>
+</resources>
