@@ -47,6 +47,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import androidx.core.app.NotificationCompat
 import com.lladlam.melox.MainActivity
 import com.lladlam.melox.MeloXAppVisibility
@@ -84,6 +85,7 @@ import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import com.lladlam.melox.core.music.model.TrackAvailability
 import com.lladlam.melox.core.remoteconfig.MeloXRemoteConfigPolicy
 import com.lladlam.melox.core.music.provider.FavoriteCapability
+import com.lladlam.melox.core.music.provider.FavoriteStateCapability
 import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.core.music.provider.PlaylistCapability
@@ -95,6 +97,7 @@ import com.lladlam.melox.ui.settings.MeloXSettingsPreferences
 import com.lladlam.melox.ui.settings.MeloXSettingsRuntime
 import com.lladlam.melox.ui.settings.MeloXSystemLyricTitleMode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -154,6 +157,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var notificationLeftAction = MeloXNotificationAction.PlayMode
     private var notificationRightAction = MeloXNotificationAction.Favorite
     private var notificationButtons: List<CommandButton> = emptyList()
+    private var notificationFavoriteJob: Job? = null
+    private val notificationPreferenceListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "notification_left_action" || key == "notification_right_action") refreshNotificationButtons()
+    }
 
     @Volatile private var lanPlayback = MeloXLanPlayback()
     @Volatile private var lanQueue: List<MeloXLanTrack> = emptyList()
@@ -448,6 +455,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             MeloXLanRuntime.onPlaybackUpdated()
             if (events.containsAny(
                     Player.EVENT_MEDIA_METADATA_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
                     Player.EVENT_REPEAT_MODE_CHANGED,
                     Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
                 )
@@ -642,12 +650,17 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
             val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-            if (!controller.isTrusted && controller.packageName != packageName) {
+            if (!controller.isTrusted && controller.packageName != packageName &&
+                !session.isMediaNotificationController(controller)) {
                 return result.build()
             }
             val commands = result.build().availableSessionCommands.buildUpon()
                 .add(SessionCommand(ACTION_NOTIFICATION_LEFT, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_NOTIFICATION_RIGHT, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_FAVORITE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_LIKE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_GPM_FAVORITE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_VIVO_FAVORITE, Bundle.EMPTY))
                 .build()
             return result.setAvailableSessionCommands(commands).build()
         }
@@ -736,10 +749,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 ACTION_CUSTOM_GPM_FAVORITE,
                 ACTION_CUSTOM_VIVO_FAVORITE -> {
                     Log.i(TAG, "System FAVORITE custom command from ${controller.packageName}")
-                    serviceScope.launch {
-                        handleSystemFavoriteToggle(outcome = { Log.i(TAG, "FAVORITE outcome: $it") })
-                    }
-                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    return dispatchSystemFavorite()
                 }
             }
             return super.onCustomCommand(session, controller, command, args)
@@ -995,6 +1005,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             .build()
         publishSystemFavoriteCustomActions()
         refreshNotificationButtons()
+        MeloXSettingsPreferences.registerChangeListener(this, notificationPreferenceListener)
         if (isOplusDevice) {
             mediaSession?.let { session ->
                 runCatching { colorOsLyricsPublisher = ColorOsLyricsPublisher(this, session) }
@@ -3010,6 +3021,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     override fun onDestroy() {
+        MeloXSettingsPreferences.unregisterChangeListener(this, notificationPreferenceListener)
         MeloXCastAudioTap.setStateChangeListener(null)
         if (screenStateReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -3140,13 +3152,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             val buttons = listOf(
                 CommandButton.Builder()
                     .setSessionCommand(SessionCommand(ACTION_CUSTOM_FAVORITE, Bundle()))
-                    .setDisplayName("收藏")
-                    .setIconResId(android.R.drawable.ic_menu_gallery)
+                    .setDisplayName(getString(R.string.notification_action_favorite))
+                    .setIconResId(R.drawable.ic_melox_notification_favorite_outline)
                     .build(),
                 CommandButton.Builder()
                     .setSessionCommand(SessionCommand(ACTION_CUSTOM_GPM_FAVORITE, Bundle()))
-                    .setDisplayName("收藏")
-                    .setIconResId(android.R.drawable.ic_menu_gallery)
+                    .setDisplayName(getString(R.string.notification_action_favorite))
+                    .setIconResId(R.drawable.ic_melox_notification_favorite_outline)
                     .build(),
                 // HyperOS 4 may only surface shuffle/repeat from the slot-based
                 // custom layout. These are standard player commands, so the
@@ -3211,7 +3223,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 else ->
                     R.drawable.ic_melox_notification_repeat_all to R.string.notification_mode_repeat_all
             }
-            MeloXNotificationAction.Favorite -> R.drawable.ic_melox_notification_favorite to R.string.notification_action_favorite
+            MeloXNotificationAction.Favorite ->
+                if (active.currentMediaItem?.mediaMetadata?.extras?.getBoolean(PlaybackTrackIdentity.IsFavoriteExtra) == true) {
+                    R.drawable.ic_melox_notification_favorite to R.string.notification_action_unfavorite
+                } else {
+                    R.drawable.ic_melox_notification_favorite_outline to R.string.notification_action_favorite
+                }
             MeloXNotificationAction.FloatingLyrics -> R.drawable.ic_melox_notification_floating_lyrics to R.string.notification_action_floating_lyrics
         }
         // ICON_UNDEFINED keeps controllers from substituting a predefined icon
@@ -3245,12 +3262,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
         }
-        MeloXNotificationAction.Favorite -> {
-            serviceScope.launch {
-                handleSystemFavoriteToggle(outcome = { Log.i(TAG, "Notification favorite: $it") })
-            }
-            Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
-        }
+        MeloXNotificationAction.Favorite -> dispatchSystemFavorite()
         MeloXNotificationAction.FloatingLyrics -> {
             val success = player?.currentMediaItem != null && requestFloatingLyricsPip()
             Futures.immediateFuture(
@@ -3285,113 +3297,86 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         return com.lladlam.melox.ui.player.MeloXFloatingLyricsPip.request(this)
     }
 
-    /**
-     * Handle a favorite custom command dispatched by an external system
-     * controller (vivo 原子随身听 etc.). Toggles the favorite state of the
-     * currently playing track against the provider that actually owns it.
-     *
-     * This is intentionally narrow:
-     *  - Only tracks that carry a resolvable [PlaybackTrackIdentity] (i.e.
-     *    provider-backed MediaItems) participate.
-     *  - Only providers that implement [FavoriteCapability] participate.
-     *  - NetEase legacy tracks (mediaId = numeric id) are silently ignored;
-     *    those tracks don't flow through the provider FavoriteCapability path.
-     *  - On failure, the caller gets a SessionResult(RESULT_SUCCESS) anyway
-     *    because external controllers generally can't display a rich error,
-     *    and we want to avoid a confusing failure toast from system UI.
-     */
-    private suspend fun handleSystemFavoriteToggle(outcome: (String) -> Unit = {}) {
-        val active = player ?: return outcome("no player")
-        val item = active.currentMediaItem ?: return outcome("no current item")
-        if (MeloXUnifiedFavorites.enabled(this)) {
-            val identity = PlaybackTrackIdentity.fromMediaItem(item)
-                ?: item.mediaId.toLongOrNull()?.takeIf { it > 0L }
-                    ?.let { MusicResourceId(MusicSource.Netease, it.toString()) }
-                ?: return outcome("unresolvable identity")
-            val track = buildMusicTrackFromMediaItem(item, identity)
-            val targetFavorite = MeloXUnifiedFavorites.toggle(this, track)
-            runCatching {
-                val extras = Bundle(item.mediaMetadata.extras).apply {
-                    putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, targetFavorite)
-                }
-                active.replaceMediaItem(
-                    active.currentMediaItemIndex,
-                    item.buildUpon()
-                        .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(extras).build())
-                        .build(),
-                )
-            }
-            Log.i(TAG, "System favorite toggled in MeloX favorites -> $targetFavorite")
-            outcome("favorited=$targetFavorite")
-            return
+    private fun dispatchSystemFavorite(): ListenableFuture<SessionResult> {
+        if (notificationFavoriteJob?.isActive == true) {
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_INFO_SKIPPED))
         }
-        val identity = PlaybackTrackIdentity.fromMediaItem(item)
-        if (identity == null) {
-            // NetEase legacy MediaItems use the numeric song id as mediaId and
-            // have no provider identity. They are still the most common case,
-            // so the system favorite button must not silently do nothing.
-            val songId = item.mediaId.toLongOrNull()?.takeIf { it > 0L }
-                ?: return outcome("unresolvable identity")
-            val cookie = { NeteaseSessionStore.readCookie(this) }
-            val targetFavorite = withContext(Dispatchers.IO) {
-                val session = NeteaseSessionStore(this@MeloXPlaybackService)
-                if (session.profile == null) session.refreshProfile()
-                val userId = session.profile?.userId
-                val currentlyFavorite = userId != null && runCatching {
-                    NeteaseLibraryClient(cookieProvider = cookie)
-                        .likedSongIdsBlocking(userId)
-                        .contains(songId)
-                }.getOrDefault(false)
-                !currentlyFavorite
+        val result = SettableFuture.create<SessionResult>()
+        val job = serviceScope.launch {
+            try {
+                val code = toggleSystemFavorite()
+                if (code != SessionResult.RESULT_SUCCESS) {
+                    MeloXPlaybackNotice.show(this@MeloXPlaybackService, getString(R.string.notification_favorite_unavailable))
+                }
+                result.set(SessionResult(code))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "System favorite failed", error)
+                MeloXPlaybackNotice.show(this@MeloXPlaybackService, getString(R.string.notification_favorite_failed))
+                result.set(SessionResult(SessionResult.RESULT_ERROR_UNKNOWN))
             }
-            runCatching {
+        }
+        notificationFavoriteJob = job
+        job.invokeOnCompletion {
+            if (!result.isDone) result.set(SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE))
+        }
+        return result
+    }
+
+    private suspend fun toggleSystemFavorite(): Int {
+        val active = player ?: return SessionResult.RESULT_ERROR_INVALID_STATE
+        val item = active.currentMediaItem ?: return SessionResult.RESULT_ERROR_INVALID_STATE
+        val index = active.currentMediaItemIndex
+        val identity = PlaybackTrackIdentity.fromMediaItem(item) ?: return SessionResult.RESULT_ERROR_NOT_SUPPORTED
+        val target = when {
+            MeloXUnifiedFavorites.enabled(this) -> withContext(Dispatchers.IO) {
+                MeloXUnifiedFavorites.toggle(this@MeloXPlaybackService, buildMusicTrackFromMediaItem(item, identity))
+            }
+            identity.sourceId.builtIn == MusicSource.Netease -> {
+                val id = identity.value.toLongOrNull() ?: return SessionResult.RESULT_ERROR_NOT_SUPPORTED
+                val cookie = { NeteaseSessionStore.readCookie(this) }
+                if (!NeteaseSessionStore.containsMusicU(cookie())) return SessionResult.RESULT_ERROR_NOT_SUPPORTED
                 withContext(Dispatchers.IO) {
-                    NeteaseMusicOperationsClient(cookieProvider = cookie)
-                        .setSongLiked(songId, targetFavorite)
+                    val userId = NeteaseSearchClient(cookieProvider = cookie).accountProfile().userId
+                    val liked = id in NeteaseLibraryClient(cookieProvider = cookie).likedSongIdsBlocking(userId)
+                    NeteaseMusicOperationsClient(cookieProvider = cookie).setSongLiked(id, !liked)
+                    !liked
                 }
-            }.onSuccess {
-                Log.i(TAG, "System favorite toggled for NetEase song $songId -> $targetFavorite")
-                outcome("favorited=$targetFavorite")
-            }.onFailure { error ->
-                Log.w(TAG, "System favorite toggle failed for NetEase song $songId", error)
-                outcome("failed: ${error.message}")
             }
-            return
+            else -> {
+                val registry = ProviderPlaybackRuntime.registryOrNull() ?: MeloXMusicProviders.create(this)
+                val provider = registry[identity.sourceId]
+                val capability = provider as? FavoriteCapability ?: return SessionResult.RESULT_ERROR_NOT_SUPPORTED
+                if (identity.sourceId.builtIn == null &&
+                    provider?.supports(com.lladlam.melox.core.music.provider.MusicCapability.Favorites) != true) {
+                    return SessionResult.RESULT_ERROR_NOT_SUPPORTED
+                }
+                withContext(Dispatchers.IO) {
+                    val track = buildMusicTrackFromMediaItem(item, identity)
+                    val liked = if (capability is FavoriteStateCapability) capability.isFavorite(track)
+                        else item.mediaMetadata.extras?.getBoolean(PlaybackTrackIdentity.IsFavoriteExtra) == true
+                    capability.setFavorite(track, !liked)
+                    !liked
+                }
+            }
         }
-        val registry = ProviderPlaybackRuntime.registryOrNull() ?: return outcome("no provider registry")
-        val provider = registry[identity.sourceId]
-        if (identity.sourceId.builtIn == null && provider?.supports(com.lladlam.melox.core.music.provider.MusicCapability.Favorites) != true)
-            return outcome("provider does not declare Favorites")
-        val favoriteCapability = provider as? FavoriteCapability ?: return outcome("provider has no FavoriteCapability: ${identity.sourceId.displayName}")
-
-        val currentExtras = item.mediaMetadata.extras
-        val currentlyFavorite = currentExtras?.getBoolean(PlaybackTrackIdentity.IsFavoriteExtra, false) ?: false
-        val actionTrack = buildMusicTrackFromMediaItem(item, identity)
-        val targetFavorite = runCatching {
-            if (favoriteCapability is com.lladlam.melox.core.music.provider.FavoriteStateCapability)
-                !favoriteCapability.isFavorite(actionTrack) else !currentlyFavorite
-        }.getOrElse { return outcome("favorite status query failed") }
-
-        runCatching {
-            favoriteCapability.setFavorite(actionTrack, targetFavorite)
-        }.onSuccess {
-            val updatedExtras = Bundle(currentExtras).apply {
-                putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, targetFavorite)
+        if (player === active && active.currentMediaItemIndex == index) {
+            val current = active.currentMediaItem
+            if (current?.mediaId == item.mediaId &&
+                current.mediaMetadata.extras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY) ==
+                    item.mediaMetadata.extras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY)) {
+                val extras = Bundle(current.mediaMetadata.extras).apply {
+                    putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, target)
+                }
+                active.replaceMediaItem(index, current.buildUpon()
+                    .setMediaMetadata(current.mediaMetadata.buildUpon().setExtras(extras).build())
+                    .build())
+                refreshNotificationButtons()
             }
-            val updatedItem = item.buildUpon()
-                .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(updatedExtras).build())
-                .build()
-            runCatching {
-                active.replaceMediaItem(active.currentMediaItemIndex, updatedItem)
-            }.onFailure { metaError ->
-                Log.w(TAG, "Failed to refresh MediaItem extras after favorite toggle", metaError)
-            }
-            Log.i(TAG, "System favorite toggled for ${identity.sourceId.displayName}:${identity.value} -> $targetFavorite")
-            outcome("favorited=${targetFavorite}")
-        }.onFailure { error ->
-            Log.w(TAG, "System favorite toggle failed for ${identity.sourceId.displayName}:${identity.value}", error)
-            outcome("failed: ${error.message}")
         }
+        Log.i(TAG, "System favorite updated for ${identity.sourceId.value}: favorited=$target")
+        return SessionResult.RESULT_SUCCESS
     }
 
     private fun buildMusicTrackFromMediaItem(item: MediaItem, identity: MusicResourceId): MusicTrack {

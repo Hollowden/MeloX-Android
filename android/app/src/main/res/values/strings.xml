@@ -152,6 +152,11 @@
     <string name="notification_mode_repeat_all">Repeat all</string>
     <string name="notification_mode_sequential">Sequential</string>
     <string name="notification_action_favorite">Favorite</string>
+    <string name="notification_action_unfavorite">Remove favorite</string>
+    <string name="notification_mode_cycle">Cycle playback mode</string>
+    <string name="notification_favorite_unavailable">Sign in to this source or enable MeloX Favorites to save this song.</string>
+    <string name="notification_favorite_failed">Could not update favorite. Try again.</string>
+    <string name="settings_notification_slots_hint">Expand the system media card to see more controls. Available buttons vary by device.</string>
     <string name="notification_action_floating_lyrics">Floating lyrics</string>
     <string name="settings_cloud_shuffle_note">For NetEase playlists, prefer the server-generated random order; fall back to local shuffle when unavailable.</string>
     <string name="settings_skip_unavailable">Skip tracks without an audio source</string>

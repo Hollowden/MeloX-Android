@@ -865,7 +865,7 @@ private fun SystemPlaybackSettings(context: android.content.Context) {
     Spacer(Modifier.height(10.dp))
     SettingsGlassGroup {
         val notificationActions = listOf(
-            com.lladlam.melox.playback.MeloXNotificationAction.PlayMode to stringResource(R.string.notification_mode_shuffle),
+            com.lladlam.melox.playback.MeloXNotificationAction.PlayMode to stringResource(R.string.notification_mode_cycle),
             com.lladlam.melox.playback.MeloXNotificationAction.Favorite to stringResource(R.string.notification_action_favorite),
             com.lladlam.melox.playback.MeloXNotificationAction.FloatingLyrics to stringResource(R.string.notification_action_floating_lyrics),
             com.lladlam.melox.playback.MeloXNotificationAction.None to stringResource(R.string.settings_notification_none),
@@ -905,6 +905,12 @@ private fun SystemPlaybackSettings(context: android.content.Context) {
                 MeloXSettingsPreferences.setString(context, "notification_right_action", it.name)
             },
             grouped = true,
+        )
+        Text(
+            stringResource(R.string.settings_notification_slots_hint),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
     Spacer(Modifier.height(10.dp))

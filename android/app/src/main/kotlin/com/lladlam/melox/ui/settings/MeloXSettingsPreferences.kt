@@ -785,6 +785,12 @@ object MeloXSettingsPreferences {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
+    internal fun registerChangeListener(context: Context, listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs(context).registerOnSharedPreferenceChangeListener(listener)
+
+    internal fun unregisterChangeListener(context: Context, listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs(context).unregisterOnSharedPreferenceChangeListener(listener)
+
     fun initialize(context: Context) = MeloXSettingsRuntime.initialize(context)
 
     fun initializeCritical(context: Context) = MeloXSettingsRuntime.initializeCritical(context)

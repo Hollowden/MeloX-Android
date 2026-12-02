@@ -16,7 +16,7 @@ import com.lladlam.melox.core.music.provider.MusicProvider
 import com.lladlam.melox.core.music.provider.LocalAggregationCapability
 import com.lladlam.melox.core.music.provider.PlaybackCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
-import com.lladlam.melox.core.music.provider.FavoriteCapability
+import com.lladlam.melox.core.music.provider.FavoriteStateCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
 import com.lladlam.melox.core.music.provider.PlaylistWriteCapability
 import com.lladlam.melox.core.music.provider.PlaylistSyncCapability
@@ -28,7 +28,7 @@ import com.lladlam.melox.core.music.model.MusicPlaylistSummary
 import java.util.UUID
 
 class LocalProvider(context: Context) : MusicProvider, SearchCapability, PlaybackCapability,
-    LocalAggregationCapability, FavoriteCapability, PlaylistCapability, PlaylistWriteCapability, PlaylistSyncCapability, LyricsCapability {
+    LocalAggregationCapability, FavoriteStateCapability, PlaylistCapability, PlaylistWriteCapability, PlaylistSyncCapability, LyricsCapability {
     private val repository = LocalMusicRepository(context)
     private val appContext = context.applicationContext
     private val isUnifiedFavorites: (MusicPlaylistSummary) -> Boolean = { playlist ->
@@ -82,6 +82,9 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
     override suspend fun setFavorite(track: MusicTrack, favorite: Boolean) {
         repository.setFavorite(track.id.value, favorite)
     }
+
+    override suspend fun isFavorite(track: MusicTrack): Boolean =
+        repository.track(track.id.value)?.isFavorite == true
 
     override suspend fun lyrics(track: MusicTrack): LyricsDocument {
         val local = repository.track(track.id.value) ?: return LyricsDocument(emptyList())

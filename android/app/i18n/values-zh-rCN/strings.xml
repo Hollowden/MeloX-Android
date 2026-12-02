@@ -144,6 +144,11 @@
     <string name="notification_mode_repeat_all">列表循环</string>
     <string name="notification_mode_sequential">顺序播放</string>
     <string name="notification_action_favorite">收藏</string>
+    <string name="notification_action_unfavorite">取消收藏</string>
+    <string name="notification_mode_cycle">切换播放方式</string>
+    <string name="notification_favorite_unavailable">请登录当前音源，或启用「弥乐我喜欢」收藏这首歌。</string>
+    <string name="notification_favorite_failed">收藏状态更新失败，请稍后重试。</string>
+    <string name="settings_notification_slots_hint">展开系统媒体卡片可查看更多按钮。显示位置和数量由手机系统决定。</string>
     <string name="notification_action_floating_lyrics">悬浮歌词</string>
     <string name="settings_cloud_shuffle_note">网易云歌单优先使用服务端随机顺序，失败时回退本地随机。</string>
     <string name="settings_skip_unavailable">无音频源时播放下一首</string>
