@@ -33,9 +33,14 @@ internal class NeteaseAuthenticatedWeapi(
         KeyFactory.getInstance("RSA").generatePublic(spec) as RSAPublicKey
     }
 
-    fun post(uri: String, data: JSONObject = JSONObject()): JSONObject {
+    fun post(
+        uri: String,
+        data: JSONObject = JSONObject(),
+        retryEmptyResponse: Boolean = true,
+    ): JSONObject {
         val rawCookie = cookieProvider()
         if (!NeteaseSessionStore.containsMusicU(rawCookie)) throw IOException("请先登录网易云音乐")
+        if (!retryEmptyResponse) return requestOnce(uri, data, rawCookie)
         return postInternal(uri, data, rawCookie)
     }
 

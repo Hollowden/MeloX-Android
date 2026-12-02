@@ -2,6 +2,7 @@ package com.lladlam.melox.core.network
 
 import android.util.Log
 import com.lladlam.melox.core.account.NeteaseSessionStore
+import com.lladlam.melox.core.library.NeteaseLibraryClient
 import com.lladlam.melox.core.library.NeteasePlaylistSummary
 import java.io.IOException
 import java.net.URLEncoder
@@ -197,16 +198,31 @@ class NeteaseMusicOperationsClient(
     suspend fun addSongToPlaylist(songId: Long, playlistId: Long) = withContext(Dispatchers.IO) {
         val spec = neteasePlaylistMutationSpec(songId, playlistId, "add")
         ensureLoggedIn()
-        val response = eapi(
-            "/api/v1/playlist/manipulate/tracks",
+        val response = authenticatedWeapi.post(
+            "/api/playlist/manipulate/tracks",
             JSONObject()
                 .put("op", spec.operation)
                 .put("pid", spec.playlistId)
                 .put("trackIds", neteasePlaylistTrackIdsPayload(listOf(spec.songId)))
                 .put("imme", "true"),
-            true,
+            retryEmptyResponse = false,
         ).requirePlaylistMutationAccepted()
-        Log.i("NeteaseOps", "playlist add pid=${spec.playlistId} id=${spec.songId} code=${neteaseMutationCode(response)}")
+        Log.i("NeteaseOps", "playlist add via WEAPI pid=${spec.playlistId} id=${spec.songId} code=${neteaseMutationCode(response)}")
+        // Confirm against a fresh server read, without replaying the mutation.
+        val library = NeteaseLibraryClient(cookieProvider, httpClient)
+        val confirmed = try {
+            if (library.playlistContainsSong(playlistId, songId)) {
+                true
+            } else {
+                delay(800)
+                library.playlistContainsSong(playlistId, songId)
+            }
+        } catch (error: IOException) {
+            Log.w("NeteaseOps", "playlist add verification unavailable pid=$playlistId id=$songId")
+            throw IOException("网易云已响应添加，但暂时无法核实云端歌单。请刷新歌单确认。", error)
+        }
+        Log.i("NeteaseOps", "playlist add verification pid=$playlistId id=$songId confirmed=$confirmed")
+        if (!confirmed) throw IOException("网易云响应了添加，但云端歌单里还没有这首歌。请稍后刷新确认。")
         Unit
     }
 
